@@ -42,7 +42,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
     public Object execute(ExecutionEvent event) throws ExecutionException {
         IProject project = selectedProject(event);
         if (project == null || !project.isAccessible()) {
-            MessageDialog.openError(HandlerUtil.getActiveShell(event), "EDT Tools", "Выберите открытый проект основной конфигурации.");
+            MessageDialog.openError(HandlerUtil.getActiveShell(event), "Перенос в расширение", "Выберите открытый проект основной конфигурации.");
             return null;
         }
 
@@ -66,14 +66,14 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             String selectedPath = saveDialog.open();
             if (selectedPath == null) return null;
             Path report = writeReport(Path.of(selectedPath), target.ref, target.label, source, changes);
-            MessageDialog.openInformation(shell, "EDT Tools",
+            MessageDialog.openInformation(shell, "Перенос в расширение",
                     "Анализ завершён. Изменено файлов: " + changes.size() + ".\n" +
                     "Целевая ветка: " + target.label + "; источник: " + source + ".\n" +
                     "Основной проект: " + project.getName() + "; расширение: " + extension.getName() +
                     ".\nОтчёт: " + report);
         } catch (Exception ex) {
             Activator.getDefault().getLog().error("Не удалось проанализировать Git diff", ex);
-            MessageDialog.openError(shell, "EDT Tools", "Не удалось построить план: " + ex.getMessage());
+            MessageDialog.openError(shell, "Перенос в расширение", "Не удалось построить план: " + ex.getMessage());
         }
         return null;
     }
@@ -87,11 +87,11 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                         && base.getName().equals(readBaseProject(candidate))) candidates.add(candidate);
             }
         } catch (Exception ex) {
-            MessageDialog.openError(shell, "EDT Tools", "Не удалось найти связанные проекты расширений: " + ex.getMessage());
+            MessageDialog.openError(shell, "Перенос в расширение", "Не удалось найти связанные проекты расширений: " + ex.getMessage());
             return null;
         }
         if (candidates.isEmpty()) {
-            MessageDialog.openError(shell, "EDT Tools", "В workspace нет открытого проекта расширения, связанного с " + base.getName() + ".");
+            MessageDialog.openError(shell, "Перенос в расширение", "В рабочей области нет открытого проекта расширения, связанного с " + base.getName() + ".");
             return null;
         }
         ElementListSelectionDialog dialog = new ElementListSelectionDialog(shell, new LabelProvider() {
@@ -230,7 +230,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
         String name = runGit(root, "branch", "--show-current").trim();
         if (!name.isEmpty()) return new Branch(name, name);
         String hash = runGit(root, "rev-parse", "--short", "HEAD").trim();
-        return new Branch("HEAD", "detached@" + hash);
+        return new Branch("HEAD", "без активной ветки (коммит " + hash + ")");
     }
 
     private static String runGit(Path root, String... arguments) throws IOException, InterruptedException {

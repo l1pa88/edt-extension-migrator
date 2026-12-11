@@ -1,6 +1,6 @@
 Manifest-Version: 1.0
 Bundle-ManifestVersion: 2
-Bundle-Name: EDT Extension Migrator
+Bundle-Name: Помощник переноса в расширения 1С:EDT
 Bundle-SymbolicName: ru.cicd.edt.extensionmigrator;singleton:=true
 Bundle-Version: 0.1.0.qualifier
 Bundle-Activator: ru.cicd.edt.extensionmigrator.Activator
