@@ -2,8 +2,8 @@
 <?eclipse version="3.4"?>
 <plugin>
    <extension point="org.eclipse.ui.commands">
-      <category id="ru.cicd.edt.extensionmigrator.category" name="EDT Tools"/>
-      <command id="ru.cicd.edt.extensionmigrator.analyze" name="Analyze branch changes" categoryId="ru.cicd.edt.extensionmigrator.category"/>
+      <category id="ru.cicd.edt.extensionmigrator.category" name="Перенос в расширение"/>
+      <command id="ru.cicd.edt.extensionmigrator.analyze" name="Анализ изменений для переноса" categoryId="ru.cicd.edt.extensionmigrator.category"/>
    </extension>
    <extension point="org.eclipse.ui.handlers">
       <handler commandId="ru.cicd.edt.extensionmigrator.analyze" class="ru.cicd.edt.extensionmigrator.AnalyzeBranchChangesHandler">
@@ -18,8 +18,8 @@
    </extension>
    <extension point="org.eclipse.ui.menus">
       <menuContribution locationURI="menu:org.eclipse.ui.main.menu?after=window">
-         <menu id="ru.cicd.edt.extensionmigrator.menu" label="EDT Tools">
-            <command commandId="ru.cicd.edt.extensionmigrator.analyze" label="Analyze branch changes" style="push"/>
+         <menu id="ru.cicd.edt.extensionmigrator.menu" label="Перенос в расширение">
+            <command commandId="ru.cicd.edt.extensionmigrator.analyze" label="Анализ изменений для переноса" style="push"/>
          </menu>
       </menuContribution>
    </extension>
