@@ -1,19 +1,28 @@
 package ru.cicd.edt.extensionmigrator;
 
-import java.io.ByteArrayOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
+import java.util.Locale;
 
 import org.eclipse.core.commands.AbstractHandler;
 import org.eclipse.core.commands.ExecutionEvent;
 import org.eclipse.core.commands.ExecutionException;
 import org.eclipse.core.resources.IProject;
+import org.eclipse.core.resources.IFile;
+import org.eclipse.core.resources.IResource;
+import org.eclipse.core.resources.IFolder;
 import org.eclipse.core.resources.ResourcesPlugin;
+import org.eclipse.core.filebuffers.FileBuffers;
+import org.eclipse.core.filebuffers.ITextFileBuffer;
+import org.eclipse.core.filebuffers.LocationKind;
 import org.eclipse.core.runtime.IAdaptable;
 import org.eclipse.core.runtime.Platform;
 import org.eclipse.core.runtime.IProgressMonitor;
@@ -26,7 +35,11 @@ import org.eclipse.ui.dialogs.ElementListSelectionDialog;
 import org.eclipse.jface.window.Window;
 import org.eclipse.jface.dialogs.TitleAreaDialog;
 import org.eclipse.jface.dialogs.IDialogConstants;
+import org.eclipse.jface.text.IDocument;
 import org.eclipse.ui.handlers.HandlerUtil;
+import org.eclipse.ui.IEditorPart;
+import org.eclipse.ui.IEditorReference;
+import org.eclipse.ui.PlatformUI;
 import org.eclipse.jface.viewers.IStructuredSelection;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.StyledText;
@@ -70,10 +83,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             if (extension == null) return null;
             Path projectRoot = project.getLocation().toFile().toPath().toAbsolutePath().normalize();
             String projectPrefix = root.relativize(projectRoot).toString().replace('\\', '/');
-            String diffBase = chooseDiffBase(root, target.ref, source);
-            String targetCommit = runGit(root, "rev-parse", target.ref + "^{commit}").trim();
-            String diffBaseCommit = runGit(root, "rev-parse", diffBase + "^{commit}").trim();
-            String sourceCommit = runGit(root, "rev-parse", source + "^{commit}").trim();
+            String targetCommit = LocalGit.commit(root, target.ref);
+            String sourceCommit = LocalGit.commit(root, source);
             IProject selectedBaseProject = project;
             IProject selectedExtension = extension;
             String selectedSource = source;
@@ -86,9 +97,12 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 protected IStatus run(IProgressMonitor monitor) {
                     monitor.beginTask("Анализ изменений для переноса", 1000);
                     try {
+                        String dev = chooseDiffBase(selectedGitRoot);
+                        String diffBaseCommit = taskBase(selectedGitRoot, dev, sourceCommit, monitor);
+                        String diffBase = dev + " (предок " + diffBaseCommit.substring(0, 10) + ")";
                         monitor.subTask("Чтение Git diff");
                         List<Change> changes = readChanges(selectedGitRoot, diffBaseCommit, sourceCommit,
-                                selectedProjectPrefix, monitor);
+                                targetCommit, selectedProjectPrefix, monitor);
                         if (monitor.isCanceled()) return Status.CANCEL_STATUS;
                         monitor.subTask("Сопоставление с моделями EDT");
                         changes = enrichWithModels(selectedBaseProject, selectedExtension,
@@ -119,7 +133,9 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                                 .error("Несовместимость API EDT при анализе переноса", ex);
                         Display.getDefault().asyncExec(() -> {
                             if (!shell.isDisposed()) MessageDialog.openError(shell, "Перенос в расширение",
-                                    "EDT не загрузила API модели, необходимое для анализа. Подробности записаны в журнал.");
+                                    "Ошибка загрузки API модели EDT: " + ex.getClass().getName() + ": "
+                                            + String.valueOf(ex.getMessage())
+                                            + "\n\nПодробности записаны в журнал.");
                         });
                         return new Status(IStatus.ERROR, Activator.PLUGIN_ID,
                                 "Несовместимость API EDT", ex);
@@ -227,12 +243,15 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             monitor.subTask("Считывание модели основной конфигурации " + baseProject.getName());
             Path baseRoot = baseProject.getLocation().toFile().toPath();
             Set<UUID> baseLookupUuids = changedObjectUuids(baseRoot, projectPrefix, changes);
-            Map<String, String> baseLookupNames = changedObjectNames(projectPrefix, changes);
+            // BM's generic attribute lookup does not index MdObject.name in EDT 2025.2.
+            // Resolve objects through their stable UUIDs from .mdo files; unresolved paths
+            // remain visible for manual review instead of failing the whole analysis.
+            Map<String, String> baseLookupNames = Map.of();
             if (baseLookupUuids.isEmpty() && baseLookupNames.isEmpty()) {
                 List<Change> unresolved = new ArrayList<>();
                 for (Change change : changes) unresolved.add(new Change(change.status, change.path, change.kind,
                         "Не удалось определить UUID объекта по изменённому файлу; требуется ручная проверка",
-                        change.diff, null, null, change.methodAnalysis));
+                        change.diff, null, null, change.methodAnalysis, change.changedMethods, change.guards, change.properties, change.dependencies));
                 monitor.worked(750);
                 return unresolved;
             }
@@ -266,6 +285,9 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             String annotationSupport = describeAnnotationSupport(extensionProject);
             List<Change> result = new ArrayList<>();
             Map<UUID, String> adoptionStatuses = new LinkedHashMap<>();
+            Map<UUID, String> objectAvailabilityStatuses = new LinkedHashMap<>();
+            Object moduleExtensionService = loadModuleExtensionService();
+            Map<String, String> interceptionStatuses = new LinkedHashMap<>();
             for (int changeIndex = 0; changeIndex < changes.size(); changeIndex++) {
                 Change change = changes.get(changeIndex);
                 String relative = change.path.replace('\\', '/');
@@ -288,15 +310,33 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                         adoptionStatus = describeAdoptionStatus(baseObject, borrowed != null, extensionProject);
                         adoptionStatuses.put(modelUuid, adoptionStatus);
                     }
+                    String availabilityStatus = objectAvailabilityStatuses.get(modelUuid);
+                    if (availabilityStatus == null) {
+                        availabilityStatus = describeObjectExtensionAvailability(baseObject, extensionProject);
+                        objectAvailabilityStatuses.put(modelUuid, availabilityStatus);
+                    }
                     modelState = "Основной объект: " + objectType(baseObject) + "." + mdObjectType.getMethod("getName").invoke(baseObject)
                             + " (" + modelUuid + "); "
                             + (borrowed == null ? "заимствованный объект в расширении не найден"
                                     : "найден в расширении: " + objectType(borrowed) + "." + mdObjectType.getMethod("getName").invoke(borrowed))
                             + "; " + describeExtensionContext(baseObject, relative)
-                            + "; " + adoptionStatus + "; " + annotationSupport;
+                            + "; " + adoptionStatus + "; " + annotationSupport
+                            + "; " + availabilityStatus;
+                }
+                String methodAnalysis = change.methodAnalysis;
+                Object borrowed = modelUuid == null ? null : extensionObjects.get(modelUuid);
+                if (borrowed != null && !change.changedMethods.isEmpty()) {
+                    String moduleKey = modelUuid + ":" + moduleRole(relative);
+                    String interceptionStatus = interceptionStatuses.get(moduleKey);
+                    if (interceptionStatus == null) {
+                        interceptionStatus = describeExistingInterceptions(baseObject, borrowed, relative,
+                                change.changedMethods, moduleExtensionService);
+                        interceptionStatuses.put(moduleKey, interceptionStatus);
+                    }
+                    if (!interceptionStatus.isBlank()) methodAnalysis += "\n" + interceptionStatus;
                 }
                 result.add(new Change(change.status, change.path, change.kind, modelState, change.diff,
-                        modelUuid, baseObject, change.methodAnalysis));
+                        modelUuid, baseObject, methodAnalysis, change.changedMethods, change.guards, change.properties, change.dependencies));
             }
             monitor.worked(250);
             return result;
@@ -507,7 +547,10 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 Map.entry("accumulationregisters", "accumulationregister"),
                 Map.entry("forms", "form"), Map.entry("tabularsections", "tabularsection"));
         var getName = mdObjectType.getMethod("getName");
-        for (int i = 0; i + 1 < parts.length; i++) {
+        // Prefer the deepest metadata node in the path. For example,
+        // Documents/<document>/Forms/<form>/Module.bsl belongs to the form,
+        // not to its parent document.
+        for (int i = parts.length - 2; i >= 0; i--) {
             String expectedType = typeByDirectory.get(parts[i].toLowerCase());
             if (expectedType == null) continue;
             String expectedName = normalizeMdName(parts[i + 1]);
@@ -622,8 +665,16 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             addEnabledContext(object, contexts, "isServer", "сервер");
             addEnabledContext(object, contexts, "isServerCall", "серверный вызов");
             addEnabledContext(object, contexts, "isExternalConnection", "внешнее соединение");
+            List<String> restrictions = new ArrayList<>();
+            boolean global = enabledFlag(object, "isGlobal");
+            boolean server = enabledFlag(object, "isServer");
+            if (global && server) restrictions.add("Глобальный + Сервер запрещено валидатором EDT");
+            if (enabledFlag(object, "isPrivileged")) restrictions.add("Привилегированный общий модуль запрещён валидатором EDT");
             return moduleRole + "; контексты общего модуля по модели EDT: "
-                    + (contexts.isEmpty() ? "не удалось определить" : String.join(", ", contexts));
+                    + (contexts.isEmpty() ? "не удалось определить" : String.join(", ", contexts))
+                    + (restrictions.isEmpty()
+                            ? "; известные проверки валидатора EDT для Global+Server и Privileged конфликтов не выявили"
+                            : "; если код переносится в общий модуль расширения: " + String.join("; ", restrictions));
         }
         return moduleRole + " объекта типа " + type
                 + "; применимость перехвата дополнительно зависит от контекста исполнения и ограничений платформы";
@@ -631,10 +682,14 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
 
     private static void addEnabledContext(Object object, List<String> contexts, String method, String label) {
         try {
-            if (Boolean.TRUE.equals(object.getClass().getMethod(method).invoke(object))) contexts.add(label);
+            if (enabledFlag(object, method)) contexts.add(label);
         } catch (ReflectiveOperationException ignored) {
             // Metadata API differs by object type; unavailable flags are omitted.
         }
+    }
+
+    private static boolean enabledFlag(Object object, String method) throws ReflectiveOperationException {
+        return Boolean.TRUE.equals(object.getClass().getMethod(method).invoke(object));
     }
 
     private static String describeAdoptionStatus(Object baseObject, boolean present, IProject extensionProject) {
@@ -659,17 +714,18 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             if (manager == null || adopter == null) return "не удалось получить сервис проверки заимствования EDT";
             Object extension = managerType.getMethod("getProject", IProject.class).invoke(manager, extensionProject);
             if (!extensionType.isInstance(extension)) return "EDT не распознала выбранный проект как расширение";
+            Class<?> modelObjectType = adopterBundle.loadClass("org.eclipse.emf.ecore.EObject");
             boolean adoptable = (boolean) adopterType
-                    .getMethod("isAdoptable", org.eclipse.emf.ecore.EObject.class).invoke(adopter, baseObject);
+                    .getMethod("isAdoptable", modelObjectType).invoke(adopter, baseObject);
             if (!present) return adoptable
                     ? "EDT подтверждает возможность заимствования объекта"
                     : "EDT запрещает заимствование объекта";
             boolean adopted = (boolean) adopterType
-                    .getMethod("isAdopted", org.eclipse.emf.ecore.EObject.class, extensionType)
+                    .getMethod("isAdopted", modelObjectType, extensionType)
                     .invoke(adopter, baseObject, extension);
             if (!adopted) return "объект с таким UUID есть в модели расширения, но EDT не подтверждает связь заимствования";
             boolean updatable = (boolean) adopterType
-                    .getMethod("isUpdatable", org.eclipse.emf.ecore.EObject.class, extensionType)
+                    .getMethod("isUpdatable", modelObjectType, extensionType)
                     .invoke(adopter, baseObject, extension);
             return updatable ? "EDT подтверждает заимствование; объект доступен для обновления"
                     : "EDT подтверждает заимствование; объект недоступен для штатного обновления";
@@ -729,6 +785,259 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
         }
     }
 
+    private static String describeObjectExtensionAvailability(Object baseObject, IProject extensionProject) {
+        var coreBundle = Platform.getBundle("com._1c.g5.v8.dt.core");
+        var metadataBundle = Platform.getBundle("com._1c.g5.v8.dt.md");
+        if (coreBundle == null || metadataBundle == null) return "проверка доступности типа объекта для расширения EDT недоступна";
+        var coreContext = coreBundle.getBundleContext();
+        var metadataContext = metadataBundle.getBundleContext();
+        if (coreContext == null || metadataContext == null) return "проверка доступности типа объекта для расширения EDT недоступна";
+        org.osgi.framework.ServiceReference<?> managerReference = null;
+        org.osgi.framework.ServiceReference<?> availabilityReference = null;
+        try {
+            Class<?> managerType = coreBundle.loadClass("com._1c.g5.v8.dt.core.platform.IV8ProjectManager");
+            Class<?> projectType = coreBundle.loadClass("com._1c.g5.v8.dt.core.platform.IV8Project");
+            Class<?> availabilityType = metadataBundle.loadClass("com._1c.g5.v8.dt.md.availability.IMdObjectAvailability");
+            managerReference = coreContext.getServiceReference(managerType);
+            availabilityReference = metadataContext.getServiceReference(availabilityType);
+            if (managerReference == null || availabilityReference == null)
+                return "EDT не предоставила сервис доступности объектов для расширения";
+            Object manager = coreContext.getService(managerReference);
+            Object availability = metadataContext.getService(availabilityReference);
+            if (manager == null || availability == null) return "не удалось получить сервис доступности объектов EDT";
+            Object extension = managerType.getMethod("getProject", IProject.class).invoke(manager, extensionProject);
+            if (!projectType.isInstance(extension)) return "EDT не распознала проект как проект расширения";
+            boolean contextActive = (boolean) managerType.getMethod("isServiceContextActive", projectType)
+                    .invoke(manager, extension);
+            if (!contextActive) return "проверка типа объекта для расширения недоступна: контекст проекта EDT не активен";
+            Object eClass = baseObject.getClass().getMethod("eClass").invoke(baseObject);
+            Class<?> eClassType = Platform.getBundle("org.eclipse.emf.ecore").loadClass("org.eclipse.emf.ecore.EClass");
+            boolean available = (boolean) availabilityType.getMethod("isAvailable",
+                    eClassType, projectType).invoke(availability, eClass, extension);
+            Object version = projectType.getMethod("getVersion").invoke(extension);
+            return available
+                    ? "EDT подтверждает доступность типа объекта " + objectType(baseObject)
+                            + " для расширения на версии " + version
+                    : "EDT сообщает, что тип объекта " + objectType(baseObject)
+                            + " недоступен для расширения на версии " + version;
+        } catch (Exception ex) {
+            return "не удалось проверить доступность типа объекта для расширения: " + describeFailure(ex);
+        } finally {
+            if (availabilityReference != null) metadataContext.ungetService(availabilityReference);
+            if (managerReference != null) coreContext.ungetService(managerReference);
+        }
+    }
+
+    private static Object loadModuleExtensionService() {
+        var bslBundle = Platform.getBundle("com._1c.g5.v8.dt.bsl");
+        if (bslBundle == null) return null;
+        try {
+            Class<?> serviceType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.common.IModuleExtensionService");
+            for (org.eclipse.core.runtime.IConfigurationElement point : Platform.getExtensionRegistry()
+                    .getConfigurationElementsFor("com._1c.g5.v8.dt.bsl.bslModuleExtensionService")) {
+                org.eclipse.core.runtime.IConfigurationElement[] services = "service".equals(point.getName())
+                        ? new org.eclipse.core.runtime.IConfigurationElement[] { point }
+                        : point.getChildren("service");
+                for (org.eclipse.core.runtime.IConfigurationElement service : services) {
+                    Object candidate = service.createExecutableExtension("class");
+                    if (serviceType.isInstance(candidate)) return candidate;
+                }
+            }
+        } catch (Exception ex) {
+            Platform.getLog(Platform.getBundle(Activator.PLUGIN_ID)).warn(
+                    "Не удалось получить сервис анализа модулей расширения EDT", ex);
+        }
+        return null;
+    }
+
+    private static String describeExistingInterceptions(Object baseObject, Object extensionObject, String path,
+            List<BslMethodAnalyzer.MethodChange> changedMethods, Object moduleExtensionService) {
+        if (moduleExtensionService == null)
+            return "Проверка существующих перехватов недоступна: EDT не предоставила сервис модулей расширения.";
+        try {
+            Object module = moduleFromObject(extensionObject, path);
+            Object baseModule = moduleFromObject(baseObject, path);
+            if (module == null) {
+                if ("модуль формы".equals(moduleRole(path)) && formDefinitionFromObject(extensionObject, path) != null)
+                    return "Целевая форма найдена в расширении, BSL-модуль ещё не создан; "
+                            + "существующие перехваты в целевом модуле не найдены.";
+                return "Для " + moduleRole(path) + " в модели расширения EDT не найден BSL-модуль; "
+                        + "существующие перехваты не проверены.";
+            }
+            var bslBundle = Platform.getBundle("com._1c.g5.v8.dt.bsl");
+            Class<?> moduleType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Module");
+            if (!moduleType.isInstance(module)) return "EDT вернула неожиданную модель для " + moduleRole(path)
+                    + "; существующие перехваты не проверены.";
+            boolean isExtensionModule = (boolean) moduleExtensionService.getClass()
+                    .getMethod("isExtensionModule", moduleType).invoke(moduleExtensionService, module);
+            if (!isExtensionModule) return "EDT не распознала модуль как модуль расширения; "
+                    + "пересечения существующих перехватов не проверены.";
+            StringBuilder findings = new StringBuilder();
+            Class<?> methodType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Method");
+            Class<?> functionType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Function");
+            Class<?> formalParamType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.FormalParam");
+            Class<?> pragmaType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Pragma");
+            @SuppressWarnings("unchecked")
+            List<Object> baseMethods = baseModule == null ? List.of()
+                    : (List<Object>) moduleType.getMethod("getMethods").invoke(baseModule);
+            for (BslMethodAnalyzer.MethodChange changed : changedMethods) {
+                String methodName = changed.name();
+                Object mapped = moduleExtensionService.getClass()
+                        .getMethod("getExtensionMethods", moduleType, String.class)
+                        .invoke(moduleExtensionService, module, methodName);
+                if (!(mapped instanceof Map<?, ?> handlers) || handlers.isEmpty()) continue;
+                for (Map.Entry<?, ?> handler : handlers.entrySet()) {
+                    Object pragma = handler.getKey();
+                    Object extendedMethod = handler.getValue();
+                    String pragmaName = (String) pragma.getClass().getMethod("getSymbol").invoke(pragma);
+                    String handlerName = (String) methodType.getMethod("getName").invoke(extendedMethod);
+                    boolean handlerFunction = functionType.isInstance(extendedMethod);
+                    @SuppressWarnings("unchecked")
+                    List<Object> parameters = (List<Object>) methodType.getMethod("getFormalParams").invoke(extendedMethod);
+                    List<String> handlerModes = new ArrayList<>();
+                    for (Object parameter : parameters) handlerModes.add(parameterDescriptor(formalParamType, parameter));
+                    @SuppressWarnings("unchecked")
+                    List<Object> pragmas = (List<Object>) methodType.getMethod("getPragmas").invoke(extendedMethod);
+                    Object targetMethod = null;
+                    for (Object candidate : baseMethods) {
+                        String candidateName = (String) methodType.getMethod("getName").invoke(candidate);
+                        if (candidateName.equalsIgnoreCase(methodName)) { targetMethod = candidate; break; }
+                    }
+                    String signatureCheck;
+                    if (targetMethod == null) {
+                        signatureCheck = "метод не найден в текущей модели основной конфигурации; сверка неполная";
+                    } else {
+                        boolean targetFunction = functionType.isInstance(targetMethod);
+                        @SuppressWarnings("unchecked")
+                        List<Object> targetParameters = (List<Object>) methodType.getMethod("getFormalParams").invoke(targetMethod);
+                        List<String> targetModes = new ArrayList<>();
+                        for (Object parameter : targetParameters) targetModes.add(parameterDescriptor(formalParamType, parameter));
+                        List<String> handlerDirectives = executionDirectiveNames(pragmas, pragmaType);
+                        @SuppressWarnings("unchecked")
+                        List<Object> targetPragmas = (List<Object>) methodType.getMethod("getPragmas").invoke(targetMethod);
+                        List<String> targetDirectives = executionDirectiveNames(targetPragmas, pragmaType);
+                        signatureCheck = handlerFunction == targetFunction && handlerModes.equals(targetModes)
+                                && handlerDirectives.equals(targetDirectives)
+                                ? "совпали тип, параметры (включая значения по умолчанию) и директивы исполнения"
+                                : "отличаются от текущей основной конфигурации: перехват "
+                                        + (handlerFunction ? "функция" : "процедура") + " " + handlerModes
+                                        + "; объект " + (targetFunction ? "функция" : "процедура") + " " + targetModes
+                                        + "; директивы перехвата " + handlerDirectives
+                                        + ", объекта " + targetDirectives;
+                    }
+                    if (findings.length() == 0)
+                        findings.append("В целевом расширении уже есть перехваты методов, изменённых в источнике:");
+                    findings.append("\n• ").append(methodName).append(" — &").append(pragmaName)
+                            .append(" (метод расширения ").append(handlerName).append("; ")
+                            .append(signatureCheck).append(')');
+                }
+            }
+            if (findings.length() == 0)
+                return "Проверка EDT: для изменённых методов существующие перехваты в целевом модуле не найдены.";
+            return findings.append("\nЭто статическая сверка модели EDT; она не подтверждает применимость перехвата платформой. Проверьте способ расширения и результат валидации EDT.").toString();
+        } catch (Exception ex) {
+            return "Не удалось проверить существующие перехваты EDT: " + describeFailure(ex);
+        }
+    }
+
+    private static List<String> executionDirectiveNames(List<Object> pragmas, Class<?> pragmaType)
+            throws ReflectiveOperationException {
+        List<String> result = new ArrayList<>();
+        for (Object item : pragmas) {
+            String symbol = (String) pragmaType.getMethod("getSymbol").invoke(item);
+            if (symbol.toLowerCase(java.util.Locale.ROOT).startsWith("на"))
+                result.add("&" + symbol.toLowerCase(java.util.Locale.ROOT));
+        }
+        return result;
+    }
+
+    private static String parameterDescriptor(Class<?> formalParamType, Object parameter)
+            throws ReflectiveOperationException {
+        String name = ((String) formalParamType.getMethod("getName").invoke(parameter))
+                .toLowerCase(java.util.Locale.ROOT);
+        boolean byValue = (boolean) formalParamType.getMethod("isByValue").invoke(parameter);
+        Object defaultValue = formalParamType.getMethod("getDefaultValue").invoke(parameter);
+        String defaultText = "";
+        if (defaultValue != null) {
+            var emfBundle = Platform.getBundle("org.eclipse.emf.ecore");
+            var xtextBundle = Platform.getBundle("org.eclipse.xtext");
+            if (emfBundle == null || xtextBundle == null)
+                defaultText = "<неразобрано>";
+            else {
+                Class<?> eObjectType = emfBundle.loadClass("org.eclipse.emf.ecore.EObject");
+                if (!eObjectType.isInstance(defaultValue)) {
+                    defaultText = "<неразобрано>";
+                } else {
+                    Class<?> nodeUtilsType = xtextBundle.loadClass("org.eclipse.xtext.nodemodel.util.NodeModelUtils");
+                    Object node = nodeUtilsType.getMethod("getNode", eObjectType).invoke(null, defaultValue);
+                    defaultText = node == null ? "<неразобрано>"
+                            : ((String) node.getClass().getMethod("getText").invoke(node)).strip();
+                }
+            }
+        }
+        return name + ":" + byValue + ":" + defaultText;
+    }
+
+    private static Object moduleFromObject(Object object, String path) {
+        try {
+            String role = moduleRole(path);
+            if ("модуль объекта".equals(role))
+                return object.getClass().getMethod("getObjectModule").invoke(object);
+            if ("модуль менеджера".equals(role))
+                return object.getClass().getMethod("getManagerModule").invoke(object);
+            if ("модуль формы".equals(role)) {
+                Object form = formDefinitionFromObject(object, path);
+                return form == null ? null : form.getClass().getMethod("getModule").invoke(form);
+            }
+            return object.getClass().getMethod("getModule").invoke(object);
+        } catch (ReflectiveOperationException ex) {
+            return null;
+        }
+    }
+
+    private static Object formDefinitionFromObject(Object object, String path) {
+        if (object == null) return null;
+        try {
+            // resolveByPath normally returns the concrete *Form metadata object,
+            // which owns an AbstractForm via getForm().
+            try {
+                Object definition = object.getClass().getMethod("getForm").invoke(object);
+                if (definition != null) return definition;
+            } catch (NoSuchMethodException ignored) {
+                // Older/model variants may resolve the owning document instead.
+            }
+            String[] parts = path.replace('\\', '/').split("/");
+            String formName = null;
+            for (int i = 0; i + 1 < parts.length; i++) {
+                if ("forms".equalsIgnoreCase(parts[i]) || "form".equalsIgnoreCase(parts[i])) {
+                    formName = parts[i + 1];
+                    break;
+                }
+            }
+            if (formName == null) return null;
+            Object value = object.getClass().getMethod("getForms").invoke(object);
+            if (!(value instanceof Iterable<?> forms)) return null;
+            Object match = null;
+            for (Object form : forms) {
+                Object name = form.getClass().getMethod("getName").invoke(form);
+                if (!(name instanceof String candidate) || !candidate.equalsIgnoreCase(formName)) continue;
+                if (match != null) return null;
+                match = form;
+            }
+            return match;
+        } catch (ReflectiveOperationException ex) {
+            return null;
+        }
+    }
+
+    private static String moduleRole(String path) {
+        String normalized = path.replace('\\', '/');
+        if (normalized.endsWith("/ObjectModule.bsl")) return "модуль объекта";
+        if (normalized.endsWith("/ManagerModule.bsl")) return "модуль менеджера";
+        if (normalized.contains("/Forms/") || normalized.contains("/Form/")) return "модуль формы";
+        return "BSL-модуль";
+    }
+
     private static IProject selectedProject(ExecutionEvent event) {
         Object selection = HandlerUtil.getCurrentSelection(event);
         if (!(selection instanceof IStructuredSelection structured) || structured.isEmpty()) return null;
@@ -739,54 +1048,83 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
 
     private static String chooseSourceBranch(org.eclipse.swt.widgets.Shell shell, Path root, String targetLabel)
             throws IOException, InterruptedException {
-        List<String> branches = listBranches(root);
+        // Integration branches are not transfer sources. ElementListSelectionDialog
+        // selects its first item when there is no explicit selection, which used to
+        // silently choose axioma-dev and produce a repository-wide comparison.
+        List<String> branches = listBranches(root).stream()
+                .filter(branch -> !isDevelopmentBranch(branch))
+                .toList();
         if (branches.isEmpty()) throw new IOException("В Git worktree не найдены локальные ветки.");
-        String preferred = branches.stream().filter(b -> b.equals("dev")).findFirst()
-                .orElseGet(() -> branches.stream().filter(b -> b.endsWith("-dev")).findFirst()
-                        .orElseGet(() -> branches.stream().filter(b -> b.endsWith("/dev")).findFirst()
-                                .orElse(branches.get(0))));
         ElementListSelectionDialog dialog = new ElementListSelectionDialog(shell, new LabelProvider());
         dialog.setTitle("Ветка с переносимыми изменениями");
-        dialog.setMessage("Выберите ветку-источник (по умолчанию dev). Целевая ветка текущего проекта: "
+        dialog.setMessage("Выберите локальную feature/bugfix-ветку. Ветки разработки исключены. Целевая ветка текущего проекта: "
                 + targetLabel);
         dialog.setElements(branches.toArray());
         dialog.setMultipleSelection(false);
-        dialog.setInitialSelections(new Object[] { preferred });
+        String taskBranch = suggestedTaskSource(targetLabel, branches);
+        if (taskBranch != null) dialog.setInitialSelections(new Object[] { taskBranch });
         if (dialog.open() != Window.OK || dialog.getResult() == null) return null;
         return (String) dialog.getResult()[0];
     }
 
-    private static List<String> listBranches(Path root) throws IOException, InterruptedException {
-        String output = runGit(root, "for-each-ref", "--format=%(refname:short)", "refs/heads");
-        return output.lines().map(String::trim).filter(s -> !s.isEmpty() && !s.endsWith("/HEAD"))
-                .distinct().sorted(Comparator.comparing((String s) -> !s.equals("dev"))
-                        .thenComparing(s -> !s.endsWith("/dev")).thenComparing(String::compareTo)).toList();
+    private static boolean isDevelopmentBranch(String branch) {
+        String normalized = branch.toLowerCase(Locale.ROOT);
+        return normalized.equals("dev") || normalized.endsWith("-dev") || normalized.endsWith("/dev");
     }
 
-    private static String chooseDiffBase(Path root, String target, String source)
-            throws IOException, InterruptedException {
-        // For a task feature branch compare only its commits since the nearest local dev line.
-        // Comparing it to an old release branch can pull thousands of unrelated paths into the plan.
-        if (!source.startsWith("feature/") && !source.startsWith("bugfix/") && !source.startsWith("hotfix/"))
-            return target;
-        String bestBase = target;
-        long bestDistance = Long.MAX_VALUE;
-        for (String candidate : listBranches(root)) {
-            if (candidate.equals(source) || !(candidate.equals("dev") || candidate.endsWith("-dev")
-                    || candidate.endsWith("/dev"))) continue;
-            try {
-                String mergeBase = runGit(root, "merge-base", candidate, source).trim();
-                if (mergeBase.isEmpty()) continue;
-                long distance = Long.parseLong(runGit(root, "rev-list", "--count", mergeBase + ".." + source).trim());
-                if (distance > 0 && distance < bestDistance) {
-                    bestDistance = distance;
-                    bestBase = candidate;
+    private static String suggestedTaskSource(String targetBranch, List<String> branches) {
+        Matcher target = Pattern.compile("^ext\\d+/(AFLT-.+)$").matcher(targetBranch);
+        if (!target.matches()) return null;
+        String expected = "feature/" + target.group(1);
+        return branches.stream().filter(branch -> branch.equalsIgnoreCase(expected)).findFirst().orElse(null);
+    }
+
+    private static List<String> listBranches(Path root) throws IOException, InterruptedException {
+        return LocalGit.branches(root);
+    }
+
+    static List<String> compilationContext(String text, int line) throws IOException {
+        List<String> stack = new ArrayList<>();
+        for (String raw : text.lines().limit(line - 1L).toList()) {
+            String directive = raw.replace("\ufeff", "").strip();
+            if (!directive.startsWith("#")) continue;
+            String key = directive.substring(1).strip().split("\\s+", 2)[0].toLowerCase(java.util.Locale.ROOT);
+            switch (key) {
+                case "если", "if" -> stack.add(directive);
+                case "иначе", "иначеесли", "else", "elsif" -> {
+                    if (stack.isEmpty()) throw new IOException("Нарушена вложенность препроцессора");
+                    stack.set(stack.size() - 1, "");
                 }
-            } catch (IOException ignored) {
-                // This local dev branch has no common history with the selected source branch.
+                case "конецесли", "endif" -> {
+                    if (stack.isEmpty()) throw new IOException("Лишний #КонецЕсли");
+                    stack.remove(stack.size() - 1);
+                }
             }
         }
-        return bestBase;
+        if (stack.contains("")) throw new IOException("Метод внутри #Иначе требует ручного переноса.");
+        return List.copyOf(stack);
+    }
+
+    private static String extensionPrefix(IProject project) {
+        try (var stream = project.getFile("src/Configuration/Configuration.mdo").getContents()) {
+            var factory = javax.xml.parsers.DocumentBuilderFactory.newInstance();
+            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            var nodes = factory.newDocumentBuilder().parse(stream).getElementsByTagName("namePrefix");
+            String prefix = nodes.getLength() == 1 ? nodes.item(0).getTextContent().strip() : "";
+            return prefix.matches("[\\p{L}_][\\p{L}\\p{N}_]*") ? prefix : "";
+        } catch (Exception ex) { return ""; }
+    }
+
+    private static String chooseDiffBase(Path root) throws IOException, InterruptedException {
+        List<String> branches = listBranches(root);
+        if (branches.contains("axioma-dev")) return "refs/heads/axioma-dev";
+        if (branches.contains("dev")) return "refs/heads/dev";
+        throw new IOException("Не найдена внутренняя локальная ветка axioma-dev или dev.");
+    }
+
+    private static String taskBase(Path root, String dev, String tip, IProgressMonitor monitor)
+            throws IOException, InterruptedException {
+        return LocalGit.taskBase(root, dev, tip, monitor);
     }
 
     private static String extensionBranchName(String currentBranch, String sourceBranch) {
@@ -821,11 +1159,14 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             Object adopter = adopterContext.getService(adopterReference);
             if (adopter == null) throw new IOException("Не удалось получить IModelObjectAdopter.");
             try {
-                List<org.eclipse.emf.ecore.EObject> objects = new ArrayList<>();
+                Class<?> modelObjectType = adopterBundle.loadClass("org.eclipse.emf.ecore.EObject");
+                List<Object> objects = new ArrayList<>();
                 for (Change change : missing) {
                     if (monitor.isCanceled()) throw new InterruptedException("Заимствование отменено пользователем.");
                     if (change.modelObject == null) throw new IOException("Не найден объект модели: " + change.path);
-                    objects.add((org.eclipse.emf.ecore.EObject) change.modelObject);
+                    if (!modelObjectType.isInstance(change.modelObject))
+                        throw new IOException("Объект не распознан EDT как EObject: " + change.path);
+                    objects.add(change.modelObject);
                 }
                 if (monitor.isCanceled()) throw new InterruptedException("Заимствование отменено пользователем.");
                 adopterType.getMethod("adoptAndAttach", List.class, extensionType, IProgressMonitor.class)
@@ -835,44 +1176,10 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
     }
 
     private static Branch currentBranch(Path root) throws IOException, InterruptedException {
-        String name = runGit(root, "branch", "--show-current").trim();
+        String name = LocalGit.current(root);
         if (!name.isEmpty()) return new Branch(name, name);
-        String hash = runGit(root, "rev-parse", "--short", "HEAD").trim();
+        String hash = LocalGit.commit(root,"HEAD").substring(0,10);
         return new Branch("HEAD", "без активной ветки (коммит " + hash + ")");
-    }
-
-    private static String runGit(Path root, String... arguments) throws IOException, InterruptedException {
-        return runGit(root, null, arguments);
-    }
-
-    private static String runGit(Path root, IProgressMonitor monitor, String... arguments)
-            throws IOException, InterruptedException {
-        List<String> command = new ArrayList<>();
-        command.add("git");
-        command.addAll(List.of(arguments));
-        Process process = new ProcessBuilder(command).directory(root.toFile()).redirectErrorStream(true).start();
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        Thread reader = new Thread(() -> {
-            try { process.getInputStream().transferTo(output); } catch (IOException ignored) { }
-        });
-        reader.start();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-        while (!process.waitFor(250, TimeUnit.MILLISECONDS)) {
-            if (monitor != null && monitor.isCanceled()) {
-                process.destroyForcibly();
-                reader.join();
-                throw new InterruptedException("Операция отменена пользователем.");
-            }
-            if (System.nanoTime() >= deadline) {
-                process.destroyForcibly();
-                reader.join();
-                throw new IOException("Команда Git не завершилась за 60 секунд: " + String.join(" ", arguments));
-            }
-        }
-        reader.join();
-        String text = output.toString(StandardCharsets.UTF_8);
-        if (process.exitValue() != 0) throw new IOException("Команда Git завершилась с ошибкой:\n" + text.trim());
-        return text;
     }
 
     private static Path findGitRoot(Path start) throws IOException, InterruptedException {
@@ -884,92 +1191,101 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
         throw new IOException("Проект не находится внутри Git worktree.");
     }
 
-    private static List<Change> readChanges(Path root, String base, String source, String projectPrefix,
+    private static List<Change> readChanges(Path root, String base, String source, String methodBase,
+            String projectPrefix,
             IProgressMonitor monitor)
             throws IOException, InterruptedException {
-        List<String> command = new ArrayList<>(List.of("diff", "--name-status", "--find-renames", base + "..." + source));
-        if (!projectPrefix.isBlank()) {
-            command.add("--");
-            command.add(projectPrefix);
-        }
-        String text = runGit(root, monitor, command.toArray(String[]::new));
+        monitor.subTask("Сравнение деревьев Git");
+        var files = LocalGit.changes(root,base,source,projectPrefix,monitor);
         monitor.worked(50);
-        List<String[]> fileStatuses = new ArrayList<>();
-        List<String> bslPaths = new ArrayList<>();
-        for (String line : text.split("\\R")) {
-            if (line.isBlank()) continue;
-            String[] parts = line.split("\\t", 3);
-            if (parts.length < 2) continue;
-            String path = parts[parts.length - 1];
-            fileStatuses.add(new String[] { parts[0], path });
-            if (path.endsWith(".bsl")) bslPaths.add(path);
-        }
-        monitor.subTask("Чтение diff для BSL-файлов (" + bslPaths.size() + ")");
-        Map<String, String> diffsByPath = readBslDiffs(root, base, source, bslPaths, monitor);
+        long bslCount = files.stream().filter(f -> f.path().endsWith(".bsl")).count();
+        Dependencies dependencies = new Dependencies(root.resolve(projectPrefix),
+                files.stream().map(LocalGit.FileChange::path).toList());
         monitor.worked(100);
         List<Change> changes = new ArrayList<>();
         int analyzedBsl = 0;
         int reportedAnalysisWork = 0;
-        for (String[] fileStatus : fileStatuses) {
-            String status = fileStatus[0];
-            String path = fileStatus[1];
+        for (var file : files) {
+            String status = file.status();
+            String path = file.path();
             String kind = classify(path);
-            String diff = "Для этого типа файла просмотр diff пока не поддерживается.";
-            if (path.endsWith(".bsl")) {
-                diff = diffsByPath.getOrDefault(path, "Для BSL-файла diff не найден в результате Git.");
-                int maxLength = 40000;
-                if (diff.length() > maxLength)
-                    diff = diff.substring(0, maxLength) + "\n… diff обрезан для отображения …";
-            }
+            String diff = file.diff();
+            Map<Integer, List<String>> guards = new LinkedHashMap<>();
             String methodAnalysis = "";
+            List<BslMethodAnalyzer.MethodChange> changedMethods = List.of();
             if (path.endsWith(".bsl")) {
                 analyzedBsl++;
-                monitor.subTask("Разбор методов BSL (" + analyzedBsl + " из " + bslPaths.size() + "): " + path);
+                monitor.subTask("Разбор методов BSL (" + analyzedBsl + " из " + (int) bslCount + "): " + path);
                 if ("M".equals(status)) {
                     try {
-                        String baseText = runGit(root, monitor, "show", base + ":" + path);
-                        String sourceText = runGit(root, monitor, "show", source + ":" + path);
-                        methodAnalysis = BslMethodAnalyzer.describe(BslMethodAnalyzer.compare(baseText, sourceText));
+                        String baseText = LocalGit.read(root, base, path, monitor);
+                        String targetText = LocalGit.read(root, methodBase, path, monitor);
+                        String sourceText = LocalGit.read(root, source, path, monitor);
+                        MergeTextResult merged = mergeText(root, monitor, targetText, baseText, sourceText);
+                        if (!merged.clean()) {
+                            methodAnalysis = "Трёхстороннее слияние конфликтует: основной проект целевой ветки "
+                                    + "и feature-ветка изменили пересекающиеся участки. Черновик для файла не сформирован; "
+                                    + "сначала требуется ручное согласование.";
+                        } else {
+                            BslMethodAnalyzer.Result taskAnalysis = BslMethodAnalyzer.compare(baseText, sourceText);
+                            BslMethodAnalyzer.Result transferAnalysis = BslMethodAnalyzer.compare(targetText, merged.text());
+                            changedMethods = BslMethodAnalyzer.restoreSourceFormatting(merged.text(), transferAnalysis.methods());
+                            for (var method : changedMethods) {
+                                if (method.newLine() < 1) continue;
+                                List<String> context = compilationContext(merged.text(), method.newLine());
+                                if (method.oldLine() > 0 && !context.equals(compilationContext(targetText, method.oldLine())))
+                                    throw new IOException("Изменились условия компиляции метода " + method.name());
+                                guards.put(method.newLine(), context);
+                            }
+                            methodAnalysis = "Трёхстороннее слияние без конфликтов. Дельта задачи (предок → feature):\n"
+                                    + BslMethodAnalyzer.describe(taskAnalysis)
+                                    + "\nИзменения для переноса (основной проект целевой ветки → результат слияния):\n"
+                                    + BslMethodAnalyzer.describe(new BslMethodAnalyzer.Result(changedMethods,
+                                            transferAnalysis.baseDirectives(), transferAnalysis.sourceDirectives(),
+                                            transferAnalysis.baseHasSyntaxErrors(), transferAnalysis.sourceHasSyntaxErrors(),
+                                            transferAnalysis.syntaxErrorDetails()));
+                        }
                     } catch (InterruptedException ex) {
                         throw ex;
                     } catch (Exception ex) {
+                        changedMethods = List.of();
                         methodAnalysis = "AST-анализ BSL недоступен: " + describeFailure(ex);
                     }
                 } else {
                     methodAnalysis = "Статус файла «" + status
                             + "»: сопоставление методов возможно только для изменения существующего файла.";
                 }
-                int report = 100 * analyzedBsl / Math.max(bslPaths.size(), 1);
+                int report = 100 * analyzedBsl / Math.max((int) bslCount, 1);
                 monitor.worked(report - reportedAnalysisWork);
                 reportedAnalysisWork = report;
             }
+            PropertyTransfer.Plan properties = null;
+            if ("M".equals(status) && propertyFile(path)) {
+                try {
+                    properties = PropertyTransfer.plan(LocalGit.read(root, base, path, monitor),
+                            LocalGit.read(root, source, path, monitor),
+                            LocalGit.read(root, methodBase, path, monitor), path.endsWith(".form"));
+                } catch (IOException ex) {
+                    properties = new PropertyTransfer.Plan(List.of(), "Не удалось получить три версии файла. " + ex.getMessage());
+                }
+            }
             changes.add(new Change(status, path, kind, "Модель EDT не проверена", diff, null, null,
-                    methodAnalysis));
+                    methodAnalysis, changedMethods, guards, properties, dependencies.check(changedMethods)));
         }
         monitor.worked(100 - reportedAnalysisWork);
         return changes;
     }
 
-    private static Map<String, String> readBslDiffs(Path root, String base, String source,
-            List<String> paths, IProgressMonitor monitor) throws IOException, InterruptedException {
-        if (paths.isEmpty()) return Map.of();
-        List<String> command = new ArrayList<>(List.of("diff", "--no-ext-diff", "--unified=5",
-                base + "..." + source, "--"));
-        command.addAll(paths);
-        String patch = runGit(root, monitor, command.toArray(String[]::new));
-        Map<String, String> result = new HashMap<>();
-        StringBuilder currentDiff = null;
-        String currentPath = null;
-        for (String line : patch.split("\\R", -1)) {
-            if (line.startsWith("diff --git a/")) {
-                if (currentDiff != null && currentPath != null) result.put(currentPath, currentDiff.toString());
-                currentPath = paths.stream().filter(path -> line.endsWith(" b/" + path)).findFirst().orElse(null);
-                currentDiff = new StringBuilder();
-            }
-            if (currentDiff != null) currentDiff.append(line).append('\n');
-        }
-        if (currentDiff != null && currentPath != null) result.put(currentPath, currentDiff.toString());
-        return result;
+    private static MergeTextResult mergeText(Path root, IProgressMonitor monitor,
+            String targetText, String baseText, String sourceText) throws IOException, InterruptedException {
+        String merged = LocalGit.merge(targetText,baseText,sourceText,monitor);
+        return new MergeTextResult(merged!=null, merged==null ? "" : merged);
+    }
+
+    private record MergeTextResult(boolean clean, String text) { }
+
+    private static boolean propertyFile(String path) {
+        return path.endsWith(".mdo") || path.endsWith("/Form.form") && !path.contains("/BaseForm/");
     }
 
     private static String classify(String path) {
@@ -978,6 +1294,104 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
         if (path.endsWith(".mdo")) return "Метаданные — проверить тип объекта и связи";
         if (path.endsWith(".mdo.xml")) return "Метаданные — проверить тип объекта и связи";
         return "Прочий файл — определить вручную";
+    }
+
+    private static final class DraftEditorDialog extends TitleAreaDialog {
+        private final String marker;
+        private final String initialCode;
+        private StyledText editor;
+        private String draftCode;
+        private Color keyword;
+        private Color comment;
+        private Color directive;
+        private Color string;
+        private Font font;
+
+        private DraftEditorDialog(org.eclipse.swt.widgets.Shell parentShell, String marker, String initialCode) {
+            super(parentShell);
+            this.marker = marker;
+            this.initialCode = initialCode;
+        }
+
+        @Override
+        public void create() {
+            super.create();
+            setTitle("Редактор черновика переноса");
+            setMessage("Проверьте и при необходимости отредактируйте код. Перенос запишет текст редактора в модуль расширения.");
+            getShell().setSize(1050, 720);
+        }
+
+        @Override
+        protected Control createDialogArea(Composite parent) {
+            Composite area = (Composite) super.createDialogArea(parent);
+            Composite content = new Composite(area, SWT.NONE);
+            content.setLayoutData(new GridData(SWT.FILL, SWT.FILL, true, true));
+            content.setLayout(new GridLayout(1, false));
+            Label instructions = new Label(content, SWT.WRAP);
+            instructions.setText("Маркер задачи // " + marker + " должен остаться парным вокруг переносимого кода.");
+            instructions.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
+            editor = new StyledText(content, SWT.BORDER | SWT.MULTI | SWT.V_SCROLL | SWT.H_SCROLL);
+            editor.setLayoutData(new GridData(SWT.FILL, SWT.FILL, true, true));
+            editor.setText(initialCode);
+            editor.setWordWrap(false);
+            editor.setTabs(4);
+            editor.setBackground(new Color(content.getDisplay(), 30, 30, 30));
+            editor.setForeground(new Color(content.getDisplay(), 212, 212, 212));
+            editor.setSelectionBackground(new Color(content.getDisplay(), 38, 79, 120));
+            keyword = new Color(content.getDisplay(), 86, 156, 214);
+            comment = new Color(content.getDisplay(), 106, 153, 85);
+            directive = new Color(content.getDisplay(), 197, 134, 192);
+            string = new Color(content.getDisplay(), 206, 145, 120);
+            font = new Font(content.getDisplay(), new FontData("Consolas", 10, SWT.NORMAL));
+            editor.setFont(font);
+            editor.addDisposeListener(event -> {
+                editor.getBackground().dispose(); editor.getForeground().dispose();
+                editor.getSelectionBackground().dispose(); keyword.dispose(); comment.dispose();
+                directive.dispose(); string.dispose(); font.dispose();
+            });
+            editor.addModifyListener(event -> applySyntaxStyles());
+            applySyntaxStyles();
+            return area;
+        }
+
+        private void applySyntaxStyles() {
+            String text = editor.getText();
+            Matcher matcher = Pattern.compile("(?iu)//.*|\\\"(?:[^\\\"]|\\\"\\\")*\\\"|"
+                    + "&[\\p{L}\\p{N}_]+(?:\\([^)]*\\))?|#[\\p{L}\\p{N}_]+|"
+                    + "\\b(?:Процедура|Функция|КонецПроцедуры|КонецФункции|Если|Тогда|ИначеЕсли|Иначе|"
+                    + "КонецЕсли|Для|Каждого|Из|Цикл|КонецЦикла|Пока|Возврат|Продолжить|Прервать|"
+                    + "Попытка|Исключение|КонецПопытки|Новый|Истина|Ложь|Неопределено|Экспорт|Асинх)\\b")
+                    .matcher(text);
+            List<org.eclipse.swt.custom.StyleRange> styles = new ArrayList<>();
+            while (matcher.find()) {
+                String token = matcher.group();
+                Color color = token.startsWith("//") ? comment : token.startsWith("\"") ? string
+                        : token.startsWith("&") || token.startsWith("#") ? directive : keyword;
+                styles.add(new org.eclipse.swt.custom.StyleRange(matcher.start(), token.length(), color, null));
+            }
+            editor.setStyleRanges(styles.toArray(org.eclipse.swt.custom.StyleRange[]::new));
+        }
+
+        @Override
+        protected void createButtonsForButtonBar(Composite parent) {
+            createButton(parent, IDialogConstants.CANCEL_ID, "Отмена", false);
+            createButton(parent, IDialogConstants.OK_ID, "Перенести код в модуль", true);
+        }
+
+        @Override
+        protected void buttonPressed(int buttonId) {
+            if (buttonId == IDialogConstants.OK_ID) {
+                String text = editor.getText();
+                if (text.isBlank()) {
+                    MessageDialog.openError(getShell(), "Черновик переноса", "Текст черновика пуст.");
+                    return;
+                }
+                draftCode = text;
+            }
+            super.buttonPressed(buttonId);
+        }
+
+        private String getDraftCode() { return draftCode; }
     }
 
     private static final class MigrationPreviewDialog extends TitleAreaDialog {
@@ -993,11 +1407,56 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
         private Text fileInfo;
         private Text extensionInfo;
         private StyledText details;
+        private Label detailsLabel;
+        private org.eclipse.swt.widgets.Button replacementDraftButton;
+        private IFile selectedTargetFile;
+        private String selectedTargetHash;
+        private Change selectedChange;
+        private boolean writingFile;
+        private Job activeWrite;
+        private final Set<String> transferred = new LinkedHashSet<>();
+
+        @Override public boolean close() {
+            if (writingFile) {
+                setMessage("Дождитесь окончания записи и проверки расширения.");
+                return false;
+            }
+            return super.close();
+        }
+
+        private void scheduleWrite(Job job) {
+            activeWrite = job;
+            writingFile = true;
+            boolean canBorrow = borrowButton.isEnabled();
+            replacementDraftButton.setEnabled(false);
+            borrowButton.setEnabled(false);
+            setMessage(job.getName() + "…");
+            job.addJobChangeListener(new org.eclipse.core.runtime.jobs.JobChangeAdapter() {
+                @Override public void done(org.eclipse.core.runtime.jobs.IJobChangeEvent event) {
+                    Display.getDefault().asyncExec(() -> {
+                        if (getShell() == null || getShell().isDisposed()) return;
+                        if (activeWrite != job) return;
+                        activeWrite = null;
+                        writingFile = false;
+                        borrowButton.setEnabled(canBorrow);
+                        setMessage("Файлов перенесено в этом окне: " + transferred.size());
+                        if (selectedChange != null) showDiff(selectedChange);
+                    });
+                }
+            });
+            job.schedule();
+        }
         private org.eclipse.swt.widgets.Button borrowButton;
+        private org.eclipse.swt.widgets.Button createBranchButton;
+        private final String handlerPrefix;
         private Color diffAdded;
         private Color diffRemoved;
         private Color diffHunk;
         private Color diffSelection;
+        private Color draftKeyword;
+        private Color draftString;
+        private Color draftComment;
+        private Color draftDirective;
         private Font diffFont;
 
         private MigrationPreviewDialog(org.eclipse.swt.widgets.Shell parentShell, Path gitRoot, Branch target,
@@ -1012,6 +1471,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             this.extensionBranch = extensionBranch;
             this.baseProject = baseProject;
             this.extensionProject = extensionProject;
+            this.handlerPrefix = extensionPrefix(extensionProject);
             this.changes = changes;
         }
 
@@ -1031,10 +1491,13 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
 
             Label summary = new Label(content, SWT.WRAP);
             summary.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-            long borrowed = changes.stream().filter(c -> c.modelState.contains("найден в расширении")).count();
+            long borrowed = changes.stream().filter(c -> c.modelState.contains("EDT подтверждает заимствование;")).count();
             long missing = changes.stream().filter(c -> c.modelState.contains("не найден")).count();
             long unmapped = changes.stream().filter(c -> c.modelState.contains("не сопоставлен")).count();
-            summary.setText("Файлов: " + changes.size() + "; объектов уже в расширении: " + borrowed
+            long manual = changes.stream().filter(c -> !c.path.endsWith(".bsl") || !"M".equals(c.status)
+                    || c.changedMethods.isEmpty()).count();
+            summary.setText("Файлов без автоматически выделенных методов: " + manual
+                    + ". Проверьте их отдельно. Запись выполняется по одному модулю.\nФайлов: " + changes.size() + "; заимствованных объектов по данным EDT: " + borrowed
                     + "; не заимствовано: " + missing + "; не сопоставлено: " + unmapped
                     + "\nОсновной проект: " + baseProject.getName() + "; расширение: " + extensionProject.getName()
                     + "; источник: " + source + "; база diff: " + diffBase
@@ -1078,8 +1541,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             extensionInfoData.heightHint = 82;
             extensionInfo.setLayoutData(extensionInfoData);
 
-            Label detailsLabel = new Label(content, SWT.NONE);
-            detailsLabel.setText("Git diff");
+            detailsLabel = new Label(content, SWT.NONE);
+            detailsLabel.setText("Изменения файла");
             details = new StyledText(content, SWT.BORDER | SWT.MULTI | SWT.READ_ONLY | SWT.V_SCROLL | SWT.H_SCROLL);
             details.setEditable(false);
             details.setWordWrap(false);
@@ -1089,6 +1552,10 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             diffRemoved = new Color(content.getDisplay(), 75, 35, 35);
             diffHunk = new Color(content.getDisplay(), 35, 48, 65);
             diffSelection = new Color(content.getDisplay(), 38, 79, 120);
+            draftKeyword = new Color(content.getDisplay(), 86, 156, 214);
+            draftString = new Color(content.getDisplay(), 206, 145, 120);
+            draftComment = new Color(content.getDisplay(), 106, 153, 85);
+            draftDirective = new Color(content.getDisplay(), 197, 134, 192);
             details.setBackground(background);
             details.setForeground(foreground);
             details.setSelectionBackground(diffSelection);
@@ -1098,7 +1565,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             details.setFont(diffFont);
             details.addDisposeListener(event -> {
                 background.dispose(); foreground.dispose(); diffAdded.dispose(); diffRemoved.dispose();
-                diffHunk.dispose(); diffSelection.dispose(); diffFont.dispose();
+                diffHunk.dispose(); diffSelection.dispose(); draftKeyword.dispose(); draftString.dispose();
+                draftComment.dispose(); draftDirective.dispose(); diffFont.dispose();
             });
             GridData detailsData = new GridData(SWT.FILL, SWT.FILL, true, true);
             detailsData.heightHint = 240;
@@ -1112,9 +1580,46 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
         }
 
         private void showDiff(Change change) {
+            selectedChange = change;
+            String marker = taskMarker();
+            boolean hasDraft = marker != null && !renderTransferCode(change, marker).isBlank();
+            selectedTargetFile = targetModuleFile(change);
+            selectedTargetHash = null;
+            try {
+                if (selectedTargetFile != null) selectedTargetHash = fileHash(selectedTargetFile);
+            } catch (Exception ignored) {
+                selectedTargetFile = null;
+            }
+            if (replacementDraftButton != null && !replacementDraftButton.isDisposed()) {
+                boolean xml = change.properties != null;
+                replacementDraftButton.setText(xml ? "Перенести свойства…" : "Редактировать и перенести код…");
+                boolean available = xml ? !change.properties.edits().isEmpty()
+                        && change.modelState.contains("найден в расширении:")
+                        && !change.modelState.contains("недоступен для расширения")
+                        && selectedTargetFile != null && selectedTargetFile.exists() : hasDraft;
+                replacementDraftButton.setEnabled(!writingFile && !transferred.contains(change.path) && available && selectedTargetFile != null && selectedTargetHash != null);
+            }
+            detailsLabel.setText("Изменения файла");
             fileInfo.setText("Файл: " + change.path + "    Статус: " + change.status
                     + "\nПроверка EDT: " + change.kind + "    Состояние: " + change.modelState);
-            extensionInfo.setText(extensionGuidance(change));
+            String guidance = extensionGuidance(change);
+            if (!change.dependencies.isEmpty()) guidance = change.dependencies + "\n" + guidance;
+            boolean targetBaselineConflict = change.changedMethods.stream().anyMatch(method ->
+                    method.recommendation().startsWith("Целевая версия основного проекта")
+                            || method.recommendation().startsWith("Целевая версия основного проекта и feature-ветка"));
+            if (change.path.endsWith(".bsl") && targetBaselineConflict)
+                guidance += "\nЧерновик не сформирован: текущая целевая версия основного проекта расходится "
+                        + "с изменением feature-ветки в этом методе. Сначала сверьте обе версии вручную.";
+            else if (change.path.endsWith(".bsl") && change.changedMethods.stream()
+                    .anyMatch(method -> "Изменён".equals(method.change()))
+                    && replacementDrafts(change).isEmpty())
+                guidance += "\nНет подходящих методов. Проверьте заимствование, совместимость и сигнатуры.";
+            if (change.path.endsWith(".bsl") && handlerPrefix.isBlank()) guidance += "\nНе удалось прочитать префикс расширения из Configuration.mdo.";
+            if (!hasDraft && !change.changedMethods.isEmpty())
+                guidance += "\nДля файла требуется ручная проверка. Неполный перенос заблокирован. Методы: "
+                        + change.changedMethods.stream().map(m -> m.name() + " (" + m.change() + ")")
+                                .collect(java.util.stream.Collectors.joining(", "));
+            extensionInfo.setText(guidance);
             String[] lines = change.diff.split("\\R", -1);
             StringBuilder rendered = new StringBuilder(change.diff.length() + lines.length * 18);
             int oldLine = 0;
@@ -1128,7 +1633,11 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 if (line.startsWith("@@")) {
                     Matcher hunk = Pattern.compile("@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@").matcher(line);
                     if (hunk.find()) { oldLine = Integer.parseInt(hunk.group(1)); newLine = Integer.parseInt(hunk.group(3)); }
-                    lineColor = diffHunk;
+                    // Hunk ranges are only needed to calculate the line-number gutter.
+                    // The file path is already shown in the file list and metadata adds no value here.
+                    continue;
+                } else if (isDiffMetadata(line)) {
+                    continue;
                 } else if (line.startsWith("+") && !line.startsWith("+++")) {
                     numbers = String.format("%5s %5d ", "", newLine++);
                     lineColor = diffAdded;
@@ -1151,7 +1660,884 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             details.setTopIndex(0);
         }
 
+        private static boolean isDiffMetadata(String line) {
+            return line.startsWith("diff --git ") || line.startsWith("index ")
+                    || line.startsWith("--- ") || line.startsWith("+++ ")
+                    || line.startsWith("new file mode ") || line.startsWith("deleted file mode ")
+                    || line.startsWith("old mode ") || line.startsWith("new mode ")
+                    || line.startsWith("similarity index ") || line.startsWith("dissimilarity index ")
+                    || line.startsWith("rename from ") || line.startsWith("rename to ")
+                    || line.startsWith("copy from ") || line.startsWith("copy to ")
+                    || line.startsWith("\\ No newline at end of file")
+                    || line.startsWith("Binary files ");
+        }
+
+        private void applyBslSyntaxStyles(String text, int startOffset) {
+            if (startOffset < 0 || startOffset > text.length()) return;
+            String code = text.substring(startOffset);
+            Pattern tokenPattern = Pattern.compile(
+                    "(?iu)//.*|\"(?:[^\"]|\"\")*\"|&[\\p{L}\\p{N}_]+(?:\\([^)]*\\))?|"
+                            + "#[\\p{L}\\p{N}_]+|\\b(?:Процедура|Функция|КонецПроцедуры|"
+                            + "КонецФункции|Если|Тогда|ИначеЕсли|Иначе|КонецЕсли|Для|Каждого|Из|Цикл|"
+                            + "КонецЦикла|Пока|КонецЦикла|Возврат|Продолжить|Прервать|Попытка|Исключение|"
+                            + "КонецПопытки|Новый|Истина|Ложь|Неопределено|Экспорт|Асинх)\\b");
+            Matcher matcher = tokenPattern.matcher(code);
+            List<org.eclipse.swt.custom.StyleRange> styles = new ArrayList<>();
+            while (matcher.find()) {
+                String token = matcher.group();
+                Color color;
+                if (token.startsWith("//")) color = draftComment;
+                else if (token.startsWith("\"")) color = draftString;
+                else if (token.startsWith("&") || token.startsWith("#")) color = draftDirective;
+                else color = draftKeyword;
+                org.eclipse.swt.custom.StyleRange style = new org.eclipse.swt.custom.StyleRange(
+                        startOffset + matcher.start(), token.length(), color, null);
+                styles.add(style);
+            }
+            details.setStyleRanges(styles.toArray(org.eclipse.swt.custom.StyleRange[]::new));
+        }
+
+        private String renderTransferCode(Change change, String marker) {
+            return renderMethods(replacementDrafts(change), change.guards, handlerPrefix, marker, change.changedMethods.size());
+        }
+
+        private static String renderMethods(List<BslMethodAnalyzer.MethodChange> drafts,
+                Map<Integer,List<String>> guards, String handlerPrefix, String marker, int expectedCount) {
+            if (handlerPrefix.isEmpty() || drafts.isEmpty() || drafts.size() != expectedCount) return "";
+            StringBuilder result = new StringBuilder();
+            for (var method : drafts) {
+                List<String> context = guards.get(method.newLine());
+                if (context == null) return "";
+                for (String guard : context) result.append(guard).append('\n');
+                StringBuilder text = new StringBuilder();
+                if (LocalMethods.eligible(method)) {
+                    text.append("// ").append(marker).append('\n');
+                    for (String directive : method.sourceExecutionDirectives())
+                        text.append(canonicalDirective(directive)).append('\n');
+                    text.append(method.sourceText().stripTrailing()).append("\n// ").append(marker);
+                } else if (isInsteadRecommendation(method) || isChangeControlRecommendation(method)) {
+                    String body = hasPreprocessorStructure(method.sourceText()) ? "" : renderChangeControlMethod(method, marker);
+                    if (body.isBlank() && isInsteadRecommendation(method)) {
+                        body = renderInsteadMethod(method);
+                        if (body.isBlank()) return "";
+                        body = "// " + marker + "\n" + body + "\n// " + marker;
+                    }
+                    Matcher declaration = Pattern.compile("(?imu)^(\\h*(?:Процедура|Функция)\\h+)"
+                            + Pattern.quote(method.name()) + "(?=\\h*\\()").matcher(body);
+                    if (!declaration.find()) return "";
+                    text.append(declaration.replaceFirst("$1" + handlerPrefix + method.name()));
+                } else {
+                    appendBoundaryDrafts(text, method, marker, handlerPrefix);
+                }
+                if (text.isEmpty()) return "";
+                result.append(text.toString().stripTrailing()).append('\n');
+                result.append("#КонецЕсли\n".repeat(context.size())).append('\n');
+            }
+            return LocalMethods.rewrite(result.toString(), drafts, handlerPrefix);
+        }
+
+        private static String renderInsteadMethod(BslMethodAnalyzer.MethodChange method) {
+            String sourceText = normalizeDraftLineEndings(method.sourceText());
+            sourceText = expandCollapsedMethod(sourceText, method.name());
+            String[] lines = sourceText.split("\n", -1);
+            int insertAt = 0;
+            while (insertAt < lines.length) {
+                String trimmed = lines[insertAt].trim();
+                if (trimmed.isEmpty()) { insertAt++; continue; }
+                if (trimmed.matches("(?iu)&На[\\p{L}0-9_]+")) { insertAt++; continue; }
+                break;
+            }
+            // A flattened AST fallback is unsafe: inline comments would swallow
+            // the rest of the physical line. Only allow the draft when the raw
+            // source slice was restored or the limited formatter fully expanded it.
+            if (sourceText.lines().anyMatch(line -> line.length() > 300)) return "";
+            StringBuilder result = new StringBuilder();
+            for (int i = 0; i < insertAt; i++) result.append(lines[i]).append('\n');
+            for (String directive : method.sourceExecutionDirectives()) {
+                boolean alreadyPresent = java.util.Arrays.stream(lines, 0, insertAt)
+                        .map(String::trim).anyMatch(line -> line.equalsIgnoreCase(directive));
+                if (!alreadyPresent) result.append(canonicalDirective(directive)).append('\n');
+            }
+            result.append("&Вместо(\"").append(method.name()).append("\")\n");
+            for (int i = insertAt; i < lines.length; i++) {
+                result.append(lines[i]);
+                if (i + 1 < lines.length) result.append('\n');
+            }
+            return result.toString();
+        }
+
+        /**
+         * Some EDT/Xtext recovery paths return a method node with whitespace
+         * normalized to one physical line. Restore readable statement breaks
+         * for the preview and generated draft. Semicolons inside strings and
+         * comments are left untouched.
+         */
+        private static String expandCollapsedMethod(String sourceText, String methodName) {
+            if (sourceText.length() < 160) return sourceText;
+            Matcher declaration = Pattern.compile("(?iu)(?:Процедура|Функция)[ \\t]+"
+                    + Pattern.quote(methodName) + "[ \\t]*\\([^)]*\\)[ \\t]*(?:Экспорт)?")
+                    .matcher(sourceText);
+            if (declaration.find()) {
+                int lineEnd = sourceText.indexOf('\n', declaration.end());
+                if (lineEnd < 0) lineEnd = sourceText.length();
+                if (!sourceText.substring(declaration.end(), lineEnd).isBlank())
+                    sourceText = sourceText.substring(0, declaration.end()) + "\n"
+                            + sourceText.substring(declaration.end(), lineEnd).stripLeading()
+                            + sourceText.substring(lineEnd);
+            }
+            if (sourceText.lines().noneMatch(line -> line.length() > 300)) return sourceText;
+            StringBuilder output = new StringBuilder(sourceText.length() + 128);
+            boolean inString = false;
+            boolean inComment = false;
+            for (int i = 0; i < sourceText.length(); i++) {
+                char ch = sourceText.charAt(i);
+                if (inComment) {
+                    output.append(ch);
+                    if (ch == '\n') inComment = false;
+                    continue;
+                }
+                if (inString) {
+                    output.append(ch);
+                    if (ch == '"') {
+                        if (i + 1 < sourceText.length() && sourceText.charAt(i + 1) == '"') {
+                            output.append(sourceText.charAt(++i));
+                        } else inString = false;
+                    }
+                    continue;
+                }
+                if (ch == '"') {
+                    inString = true;
+                    output.append(ch);
+                    continue;
+                }
+                if (ch == '/' && i + 1 < sourceText.length() && sourceText.charAt(i + 1) == '/') {
+                    inComment = true;
+                    output.append(ch).append(sourceText.charAt(++i));
+                    continue;
+                }
+                output.append(ch);
+                if (ch == ';') {
+                    int next = i + 1;
+                    while (next < sourceText.length() && Character.isWhitespace(sourceText.charAt(next))) next++;
+                    if (next < sourceText.length()) {
+                        while (output.length() > 0 && output.charAt(output.length() - 1) == ' ')
+                            output.setLength(output.length() - 1);
+                        output.append('\n');
+                        i = next - 1;
+                    }
+                }
+            }
+            return output.toString();
+        }
+
+        private static String normalizeDraftLineEndings(String text) {
+            return text.replace("\r\n", "\n").replace('\r', '\n')
+                    .replace('\u0085', '\n').replace('\u2028', '\n').replace('\u2029', '\n');
+        }
+
+        private static String renderChangeControlMethod(BslMethodAnalyzer.MethodChange method, String marker) {
+            String baseText = method.baseText().replace("\r\n", "\n").replace('\r', '\n');
+            String sourceText = method.sourceText().replace("\r\n", "\n").replace('\r', '\n');
+            String[] base = trimTrailingEmptyLines(baseText.split("\n", -1));
+            String[] source = trimTrailingEmptyLines(sourceText.split("\n", -1));
+            if (base.length < 3 || source.length < 3 || base.length > 3000 || source.length > 3000)
+                return "";
+            if ((long) base.length * source.length > 2_000_000L) return "";
+            if (!method.baseDescription().split(";", 2)[0]
+                    .equals(method.sourceDescription().split(";", 2)[0])) return "";
+            if (sameMethodHeader(base, source) == false) return "";
+            List<LineEdit> edits = lineEdits(base, source);
+            if (edits == null || edits.stream().noneMatch(edit -> edit.kind != ' ')) return "";
+            StringBuilder output = new StringBuilder();
+            for (String directive : method.sourceExecutionDirectives()) output.append(canonicalDirective(directive)).append('\n');
+            int header = -1;
+            Pattern methodDeclaration = Pattern.compile("(?iu)^\\s*(?:(?:Асинх)\\s+)?(?:Процедура|Функция)\\s+");
+            for (int position = 0; position < edits.size();) {
+                LineEdit edit = edits.get(position);
+                if (header < 0 && edit.kind == ' ' && methodDeclaration.matcher(edit.line).find()) {
+                    header = 1;
+                    output.append("&ИзменениеИКонтроль(\"").append(method.name()).append("\")\n");
+                }
+                if (edit.kind == ' ') {
+                    output.append(edit.line).append('\n');
+                    position++;
+                    continue;
+                }
+                if (edit.line.isBlank() && edit.kind == '-') {
+                    // Whitespace-only differences do not need control markers and
+                    // are ignored by the platform's applicability comparison.
+                    output.append('\n');
+                    position++;
+                    continue;
+                }
+                List<String> removed = new ArrayList<>();
+                List<String> inserted = new ArrayList<>();
+                while (position < edits.size() && edits.get(position).kind != ' ') {
+                    edit = edits.get(position++);
+                    if (edit.kind == '-') removed.add(edit.line);
+                    else if (edit.kind == '+') inserted.add(edit.line);
+                }
+                if (removed.size() + inserted.size() > 100) return "";
+                String removedText = String.join("\n", removed);
+                String insertedText = String.join("\n", inserted);
+                if (hasPreprocessorStructure(removedText) || hasPreprocessorStructure(insertedText)) return "";
+                if (!removed.isEmpty()) {
+                    String indent = leadingWhitespace(removedText);
+                    output.append(indent).append("#Удаление\n").append(removedText).append('\n')
+                            .append(indent).append("#КонецУдаления\n");
+                }
+                if (!inserted.isEmpty()) {
+                    String indent = leadingWhitespace(insertedText);
+                    output.append(indent).append("#Вставка\n")
+                            .append(indent).append("// ").append(marker).append('\n')
+                            .append(insertedText).append('\n')
+                            .append(indent).append("// ").append(marker).append('\n')
+                            .append(indent).append("#КонецВставки\n");
+                }
+            }
+            if (header < 0 || output.indexOf("#Вставка") == -1) return "";
+            return output.toString();
+        }
+
+        private static String[] trimTrailingEmptyLines(String[] lines) {
+            int end = lines.length;
+            while (end > 0 && lines[end - 1].isEmpty()) end--;
+            return java.util.Arrays.copyOf(lines, end);
+        }
+
+        private static boolean sameMethodHeader(String[] left, String[] right) {
+            Pattern declaration = Pattern.compile("(?iu)^\\s*(?:(?:Асинх)\\s+)?(?:Процедура|Функция)\\s+");
+            String leftHeader = java.util.Arrays.stream(left).filter(line -> declaration.matcher(line).find())
+                    .findFirst().orElse("").trim();
+            String rightHeader = java.util.Arrays.stream(right).filter(line -> declaration.matcher(line).find())
+                    .findFirst().orElse("").trim();
+            return !leftHeader.isBlank() && leftHeader.equalsIgnoreCase(rightHeader);
+        }
+
+        private static List<LineEdit> lineEdits(String[] left, String[] right) {
+            int n = left.length, m = right.length;
+            int[][] lcs = new int[n + 1][m + 1];
+            for (int i = n - 1; i >= 0; i--) {
+                for (int j = m - 1; j >= 0; j--)
+                lcs[i][j] = sameCodeLine(left[i], right[j]) ? lcs[i + 1][j + 1] + 1
+                            : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+            }
+            List<LineEdit> edits = new ArrayList<>();
+            int i = 0, j = 0;
+            while (i < n || j < m) {
+                if (i < n && j < m && sameCodeLine(left[i], right[j])) {
+                    edits.add(new LineEdit(' ', left[i++])); j++;
+                } else if (i < n && (j == m || lcs[i + 1][j] >= lcs[i][j + 1])) {
+                    edits.add(new LineEdit('-', left[i++]));
+                } else {
+                    edits.add(new LineEdit('+', right[j++]));
+                }
+            }
+            return edits;
+        }
+
+        private static boolean sameCodeLine(String left, String right) {
+            return left.equals(right) || left.isBlank() && right.isBlank()
+                    || left.strip().equals(right.strip());
+        }
+
+        private static String canonicalDirective(String directive) {
+            String normalized = directive == null ? "" : directive.trim().toLowerCase(java.util.Locale.ROOT);
+            return switch (normalized) {
+                case "&насервере" -> "&НаСервере";
+                case "&насерверебезконтекста" -> "&НаСервереБезКонтекста";
+                case "&наклиенте" -> "&НаКлиенте";
+                case "&наклиентенасервере" -> "&НаКлиентеНаСервере";
+                case "&наклиентенасерверебезконтекста" -> "&НаКлиентеНаСервереБезКонтекста";
+                case "&насерверенаклиенте" -> "&НаСервереНаКлиенте";
+                default -> directive;
+            };
+        }
+
+        private record LineEdit(char kind, String line) { }
+
+        private static String leadingWhitespace(String text) {
+            if (text == null || text.isEmpty()) return "";
+            for (String line : text.split("\\n")) {
+                if (line.isBlank()) continue;
+                int index = 0;
+                while (index < line.length() && (line.charAt(index) == ' ' || line.charAt(index) == '\t')) index++;
+                return line.substring(0, index);
+            }
+            return "";
+        }
+
+        private String taskMarker() {
+            Matcher matcher = Pattern.compile("AFLT-(\\d+)", Pattern.CASE_INSENSITIVE).matcher(source);
+            return matcher.find() ? "AFLT-" + matcher.group(1) : null;
+        }
+
+        private IFile targetModuleFile(Change change) {
+            try {
+                Path basePath = baseProject.getLocation().toFile().toPath().toAbsolutePath().normalize();
+                Path relativeProject = gitRoot.toAbsolutePath().normalize().relativize(basePath);
+                String prefix = relativeProject.toString().replace('\\', '/');
+                String path = change.path.replace('\\', '/');
+                if (!prefix.isBlank()) {
+                    if (!path.startsWith(prefix + "/")) return null;
+                    path = path.substring(prefix.length() + 1);
+                }
+                IFile file = extensionProject.getFile(path);
+                // A form module is commonly absent until the first extension
+                // interception is written. Eclipse may report a phantom IFile as
+                // read-only, so only enforce the workspace flag for existing files.
+                return (!file.exists() || !file.isReadOnly()) && targetFileMatchesObject(change, file) ? file : null;
+            } catch (Exception ex) {
+                return null;
+            }
+        }
+
+        private boolean targetFileMatchesObject(Change change, IFile file) throws IOException {
+            if (change.modelUuid == null || file.getLocation() == null) return false;
+            Path root = extensionProject.getLocation().toFile().toPath().toAbsolutePath().normalize();
+            Path directory = file.getLocation().toFile().toPath().toAbsolutePath().normalize().getParent();
+            Set<String> expectedUuids = new LinkedHashSet<>();
+            expectedUuids.add(change.modelUuid.toString().toLowerCase(java.util.Locale.ROOT));
+            // EDT stores form metadata in Form.form under its owner document's folder;
+            // there may be no separate .mdo containing the form UUID. Accept the owner
+            // UUID as a secondary identity only for nested form metadata objects.
+            if (objectTypeEndsWith(change.modelObject, "Form")) {
+                Object container = eContainer(change.modelObject);
+                for (int depth = 0; depth < 4 && container != null; depth++) {
+                    UUID ownerUuid = mdObjectUuid(container);
+                    if (ownerUuid != null) {
+                        expectedUuids.add(ownerUuid.toString().toLowerCase(java.util.Locale.ROOT));
+                        break;
+                    }
+                    container = eContainer(container);
+                }
+            }
+            for (int depth = 0; depth < 6 && directory != null && directory.startsWith(root); depth++) {
+                try (var candidates = Files.newDirectoryStream(directory, "*.mdo")) {
+                    for (Path candidate : candidates) {
+                        String contents = Files.readString(candidate, StandardCharsets.UTF_8)
+                                .toLowerCase(java.util.Locale.ROOT);
+                        for (String expectedUuid : expectedUuids)
+                            if (contents.contains(expectedUuid)) return true;
+                    }
+                }
+                if (directory.equals(root)) break;
+                directory = directory.getParent();
+            }
+            return false;
+        }
+
+        private static Object eContainer(Object object) {
+            if (object == null) return null;
+            try { return object.getClass().getMethod("eContainer").invoke(object); }
+            catch (ReflectiveOperationException ex) { return null; }
+        }
+
+        private static UUID mdObjectUuid(Object object) {
+            if (object == null) return null;
+            try {
+                Object uuid = object.getClass().getMethod("getUuid").invoke(object);
+                return uuid instanceof UUID value ? value : null;
+            } catch (ReflectiveOperationException ex) {
+                return null;
+            }
+        }
+
+        private static boolean objectTypeEndsWith(Object object, String suffix) {
+            if (object == null) return false;
+            try {
+                Object eClass = object.getClass().getMethod("eClass").invoke(object);
+                String name = (String) eClass.getClass().getMethod("getName").invoke(eClass);
+                return name != null && name.endsWith(suffix);
+            } catch (ReflectiveOperationException ex) {
+                return false;
+            }
+        }
+
+        private boolean hasDirtyEditor(IFile file) {
+            for (var window : PlatformUI.getWorkbench().getWorkbenchWindows()) {
+                if (window.getActivePage() == null) continue;
+                for (IEditorReference reference : window.getActivePage().getEditorReferences()) {
+                    IEditorPart editor = reference.getEditor(false);
+                    if (editor == null || !editor.isDirty()) continue;
+                    IFile editorFile = editor.getEditorInput().getAdapter(IFile.class);
+                    if (file.equals(editorFile)) return true;
+                }
+            }
+            return false;
+        }
+
+        private static void ensureParentFolders(org.eclipse.core.resources.IContainer container,
+                IProgressMonitor monitor) throws org.eclipse.core.runtime.CoreException {
+            if (container.exists()) return;
+            if (container instanceof IFolder folder) {
+                ensureParentFolders(folder.getParent(), monitor);
+                folder.create(true, true, monitor);
+            }
+        }
+
+        private static boolean interceptionCheckIsClear(Change change) {
+            return change.methodAnalysis != null
+                    && change.methodAnalysis.contains("существующие перехваты в целевом модуле не найдены");
+        }
+
+        /**
+         * Update an existing BSL module through Eclipse's shared text buffer.
+         * EDT/Xtext and open editors observe that buffer; writing the IFile
+         * directly can leave their model out of sync with the on-disk file.
+         */
+        private static void writeModuleContents(IFile file, String oldText, String updated,
+                Charset charset, IProgressMonitor monitor) throws Exception {
+            ensureParentFolders(file.getParent(), monitor);
+            if (!file.exists()) {
+                try (var input = new ByteArrayInputStream(updated.getBytes(charset))) {
+                    file.create(input, IResource.NONE, monitor);
+                }
+                return;
+            }
+
+            org.eclipse.core.runtime.IPath path = file.getFullPath();
+            var manager = FileBuffers.getTextFileBufferManager();
+            boolean connected = false;
+            try {
+                manager.connect(path, LocationKind.IFILE, monitor);
+                connected = true;
+                ITextFileBuffer buffer = manager.getTextFileBuffer(path, LocationKind.IFILE);
+                if (buffer == null || buffer.getDocument() == null)
+                    throw new IOException("EDT не предоставила текстовый буфер для " + file.getProjectRelativePath());
+                IDocument document = buffer.getDocument();
+                if (buffer.isDirty() || !oldText.equals(document.get()))
+                    throw new IOException("Текстовый буфер EDT отличается от файла "
+                            + file.getProjectRelativePath() + ". Обновите редактор и повторите перенос.");
+                document.set(updated);
+                buffer.commit(monitor, false);
+            } finally {
+                if (connected) manager.disconnect(path, LocationKind.IFILE, monitor);
+            }
+        }
+
+        private static String fileHash(IFile file) throws Exception {
+            if (!file.exists()) return "MISSING";
+            byte[] data = Files.readAllBytes(file.getLocation().toFile().toPath());
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+        }
+
+        private boolean hasDirtyBaseFiles() throws Exception {
+            String basePrefix = relativeProjectPrefix(baseProject);
+            String extensionPrefix = relativeProjectPrefix(extensionProject);
+            for (String candidate : LocalGit.dirty(gitRoot)) {
+                boolean inBase = basePrefix.isBlank()
+                        ? extensionPrefix.isBlank() || !(candidate.equals(extensionPrefix)
+                                || candidate.startsWith(extensionPrefix + "/"))
+                        : candidate.equals(basePrefix) || candidate.startsWith(basePrefix + "/");
+                if (inBase) return true;
+            }
+            return false;
+        }
+
+        private String relativeProjectPrefix(IProject project) throws IOException {
+            try {
+                Path root = gitRoot.toAbsolutePath().normalize();
+                Path projectPath = project.getLocation().toFile().toPath().toAbsolutePath().normalize();
+                if (!projectPath.startsWith(root)) throw new IOException("Проект вне Git worktree: " + project.getName());
+                return root.relativize(projectPath).toString().replace('\\', '/');
+            } catch (IllegalArgumentException ex) {
+                throw new IOException("Не удалось определить путь проекта относительно Git worktree.", ex);
+            }
+        }
+
+        private Set<String> errors() throws Exception {
+            Set<String> result = new LinkedHashSet<>();
+            for (var m : extensionProject.findMarkers(org.eclipse.core.resources.IMarker.PROBLEM, true, IResource.DEPTH_INFINITE)) {
+                if (m.getAttribute("severity", -1) == org.eclipse.core.resources.IMarker.SEVERITY_ERROR)
+                    result.add(m.getResource().getProjectRelativePath() + " (" + m.getAttribute("lineNumber", 0)
+                            + ") " + m.getAttribute("message", ""));
+            }
+            if (!ModelIssues.collect(extensionProject, result)) result.add(MODEL_UNKNOWN);
+            return result;
+        }
+
+        private static final String MODEL_UNKNOWN = "Не удалось получить диагностику модели EDT.";
+        private String checkBuild(Set<String> before, IProgressMonitor monitor) {
+            try {
+                Job.getJobManager().join(ResourcesPlugin.FAMILY_AUTO_BUILD, monitor);
+                extensionProject.build(org.eclipse.core.resources.IncrementalProjectBuilder.INCREMENTAL_BUILD, monitor);
+                Job.getJobManager().join(ResourcesPlugin.FAMILY_AUTO_BUILD, monitor);
+                Set<String> current = errors();
+                for (int attempt = 0; attempt < 4 && !monitor.isCanceled(); attempt++) {
+                    Thread.sleep(500);
+                    Set<String> next = errors();
+                    boolean stable = next.equals(current);
+                    current = next;
+                    if (attempt >= 2 && stable) break;
+                }
+                boolean unknown = before.contains(MODEL_UNKNOWN) || current.contains(MODEL_UNKNOWN);
+                current.removeAll(before);
+                if (unknown) current.add(MODEL_UNKNOWN);
+                return current.stream().limit(10).collect(java.util.stream.Collectors.joining("\n"));
+            } catch (Exception ex) {
+                return "Проверка не завершена. " + describeFailure(ex);
+            }
+        }
+
+        // A controlled method must still reproduce the base when insertions are omitted.
+        private static List<String> controlledBase(String code) {
+            List<String> result = new ArrayList<>();
+            boolean controlled = false, insertion = false;
+            for (String line : code.lines().toList()) {
+                String token = line.strip().toLowerCase(java.util.Locale.ROOT);
+                if (token.startsWith("&изменениеиконтроль(")) controlled = true;
+                if (!controlled) continue;
+                if (token.equals("#вставка")) insertion = true;
+                if (!insertion) result.add(line);
+                if (token.equals("#конецвставки")) insertion = false;
+                if (token.matches("^(конецпроцедуры|конецфункции)\\b.*")) controlled = false;
+            }
+            return result;
+        }
+
+        private static List<String> structure(String code) {
+            return Pattern.compile("(?imu)^\\h*(?:&[^\\r\\n]+|#[^\\r\\n]+|(?:КонецПроцедуры|КонецФункции)\\b|(?:Процедура|Функция)\\h+[^\\r\\n]*)")
+                    .matcher(code).results().map(m -> m.group().strip()).toList();
+        }
+
+        private void undoModule(IFile file, byte[] prior, String hash, String path) {
+            if (hasDirtyEditor(file)) {
+                MessageDialog.openError(getShell(), "Откат", "В редакторе есть несохранённые изменения.");
+                return;
+            }
+            Job job = new Job("Отмена записи модуля") {
+                @Override protected IStatus run(IProgressMonitor monitor) {
+                    try {
+                        if (!hash.equals(fileHash(file)) || !extensionBranch.equals(currentBranch(gitRoot).ref)
+                                || !targetCommit.equals(LocalGit.commit(gitRoot, "HEAD")))
+                            throw new IOException("Модуль или ветка изменились после записи.");
+                        if (prior == null) file.delete(IResource.KEEP_HISTORY, monitor);
+                        else file.setContents(new ByteArrayInputStream(prior), IResource.KEEP_HISTORY, monitor);
+                        Display.getDefault().asyncExec(() -> {
+                            transferred.remove(path);
+                        });
+                        return Status.OK_STATUS;
+                    } catch (Exception ex) {
+                        return new Status(IStatus.ERROR, Activator.PLUGIN_ID, "Откат не выполнен. " + describeFailure(ex), ex);
+                    }
+                }
+            };
+            job.setRule(file);
+            scheduleWrite(job);
+        }
+
+        private void applySelectedDraft(String code, ControlledMerge.Plan plan) {
+            if (selectedChange == null) return;
+            String marker = taskMarker();
+            IFile file = targetModuleFile(selectedChange);
+            String expectedHash = selectedTargetHash;
+            if (file == null || !file.equals(selectedTargetFile) || expectedHash == null || code.isBlank()) {
+                MessageDialog.openError(getShell(), "Перенос кода", "Не найден связанный файл в проекте расширения.");
+                return;
+            }
+            boolean xml = selectedChange.properties != null;
+            if (!xml) {
+                long markerCount = java.util.regex.Pattern.compile("(?im)^\\s*//\\s*"
+                        + java.util.regex.Pattern.quote(marker) + "\\s*$").matcher(code).results().count();
+                if (markerCount < 2 || markerCount % 2 != 0) {
+                    MessageDialog.openError(getShell(), "Перенос кода",
+                            "Сохраните парные маркеры // " + marker + " вокруг переносимого кода.");
+                    return;
+                }
+                String expected = plan.preview();
+                try {
+                    ControlledMerge.protect(expected, code, marker);
+                } catch (IOException ex) {
+                    MessageDialog.openError(getShell(), "Перенос кода", ex.getMessage());
+                    return;
+                }
+                if (!controlledBase(code).equals(controlledBase(expected))) {
+                    MessageDialog.openError(getShell(), "Перенос кода",
+                            "Изменён контролируемый исходный код. Редактируйте только содержимое #Вставка.");
+                    return;
+                }
+                if (!structure(code).equals(structure(expected))) {
+                    MessageDialog.openError(getShell(), "Перенос кода", "Изменились директивы или объявления методов. Восстановите структуру черновика.");
+                    return;
+                }
+            }
+            if (hasDirtyEditor(file)) {
+                MessageDialog.openError(getShell(), "Перенос кода",
+                        "Файл открыт с несохранёнными изменениями. Сохраните его и повторите анализ перед переносом.");
+                return;
+            }
+            String current;
+            try {
+                current = currentBranch(gitRoot).ref;
+                if (extensionBranch == null || !extensionBranch.equals(current)) {
+                    MessageDialog.openError(getShell(), "Перенос кода",
+                            "Сначала откройте целевую ветку расширения " + extensionBranch + " и повторите анализ.");
+                    return;
+                }
+                if (!targetCommit.equals(LocalGit.commit(gitRoot, "HEAD"))) {
+                    MessageDialog.openError(getShell(), "Перенос кода",
+                            "HEAD изменился после анализа. Повторите анализ, чтобы сверить код с актуальной веткой.");
+                    return;
+                }
+                if (!expectedHash.equals(fileHash(file))) {
+                    MessageDialog.openError(getShell(), "Перенос кода",
+                            "Файл расширения изменился после анализа. Повторите анализ, чтобы не записать код поверх новых правок.");
+                    return;
+                }
+            } catch (Exception ex) {
+                MessageDialog.openError(getShell(), "Перенос кода", "Не удалось проверить ветку: " + ex.getMessage());
+                return;
+            }
+            if (!MessageDialog.openConfirm(getShell(), "Внести изменения в расширение",
+                    (selectedChange.dependencies.isBlank() ? "" : selectedChange.dependencies + "\n\n")
+                            + (xml ? code + "\n\nОбновить свойства в файле:\n" : !plan.original().isEmpty() ? "Объединить правки в существующем перехвате:\n" : file.exists() ? "Добавить черновик в файл:\n" : "Создать файл модуля и внести код:\n")
+                            + file.getProjectRelativePath()
+                            + "\n\nПредыдущая версия будет сохранена в локальной истории Eclipse. Продолжить?"))
+                return;
+            replacementDraftButton.setEnabled(false);
+            Change writing = selectedChange;
+            String taskMarker = marker;
+            String generatedCode = code;
+            Job transfer = new Job("Перенос изменений в расширение") {
+                @Override protected IStatus run(IProgressMonitor monitor) {
+                    try {
+                        if (!extensionBranch.equals(currentBranch(gitRoot).ref)
+                                || !targetCommit.equals(LocalGit.commit(gitRoot, "HEAD")))
+                            throw new IOException("Целевая ветка или HEAD изменились; повторите анализ.");
+                        if (hasDirtyBaseFiles()) throw new IOException("Основной проект содержит незакоммиченные изменения; повторите анализ после их фиксации.");
+                        if (file.exists() && file.isReadOnly()) throw new IOException("Файл расширения недоступен для записи.");
+                        final boolean[] dirtyEditor = { false };
+                        Display.getDefault().syncExec(() -> dirtyEditor[0] = hasDirtyEditor(file));
+                        if (dirtyEditor[0]) throw new IOException("Файл расширения открыт с несохранёнными изменениями.");
+                        if (!expectedHash.equals(fileHash(file)))
+                            throw new IOException("Файл расширения изменился после анализа; повторите анализ.");
+                        String charsetName = file.exists() ? file.getCharset() : file.getProject().getDefaultCharset();
+                        Charset charset = Charset.forName(charsetName);
+                        final byte[] prior;
+                        String oldText;
+                        if (file.exists()) {
+                            try (var input = file.getContents()) {
+                                prior = input.readAllBytes();
+                                oldText = new String(prior, charset).replaceFirst("^\\ufeff", "");
+                            }
+                        } else {
+                            prior = null;
+                            oldText = "";
+                        }
+                        String updated;
+                        if (xml) {
+                            updated = PropertyTransfer.apply(writing.properties, oldText);
+                        } else {
+                            if (Pattern.compile("(?im)^\\h*//\\h*" + Pattern.quote(taskMarker) + "\\h*$").matcher(oldText).find())
+                                throw new IOException("В файле уже есть маркер " + taskMarker + ". Проверьте повторный перенос.");
+                            String lineDelimiter = oldText.contains("\r\n") ? "\r\n" : "\n";
+                            String normalizedCode = generatedCode.replace("\r\n", "\n").replace('\r', '\n')
+                                    .replace("\n", lineDelimiter);
+                            String separator = oldText.isEmpty() ? "" : oldText.endsWith("\n") || oldText.endsWith("\r")
+                                    ? lineDelimiter : lineDelimiter + lineDelimiter;
+                            boolean replacing = !plan.original().isEmpty();
+                            updated = replacing ? plan.apply(oldText, normalizedCode) : oldText + separator + normalizedCode;
+                            String remaining = replacing ? plan.apply(oldText, "") : oldText;
+                            if (!updated.endsWith(lineDelimiter)) updated += lineDelimiter;
+                            Matcher declarations = Pattern.compile("(?imu)^\\h*(?:Процедура|Функция)\\h+([\\p{L}_][\\p{L}\\p{N}_]*)").matcher(generatedCode);
+                            Set<String> occupied = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+                            while (declarations.find()) {
+                                String name = declarations.group(1);
+                                if (!occupied.add(name) || Pattern.compile("(?imu)^\\h*(?:Процедура|Функция)\\h+" +
+                                        Pattern.quote(name) + "\\h*\\(").matcher(remaining).find())
+                                    throw new IOException("Имя обработчика уже занято: " + name);
+                            }
+                        }
+                        if (monitor.isCanceled()) return Status.CANCEL_STATUS;
+                        Set<String> before = errors();
+                        if (!expectedHash.equals(fileHash(file)) || !extensionBranch.equals(currentBranch(gitRoot).ref)
+                                || !targetCommit.equals(LocalGit.commit(gitRoot, "HEAD")))
+                            throw new IOException("Файл или ветка изменились во время проверки.");
+                        writeModuleContents(file, oldText, updated, charset, monitor);
+                        String hash = fileHash(file);
+                        String reportText;
+                        try {
+                            String actual;
+                            try (var saved = file.getContents()) {
+                                actual = new String(saved.readAllBytes(), charset).replaceFirst("^\\ufeff", "");
+                            }
+                            reportText = actual.equals(updated) ? checkBuild(before, monitor)
+                                    : "Сохранённый текст отличается от черновика. Проверьте файл.";
+                        } catch (Exception ex) {
+                            reportText = "Файл записан, но проверка не завершена. " + describeFailure(ex);
+                        }
+                        String report = reportText;
+                        Display.getDefault().asyncExec(() -> {
+                            if (getShell() != null && !getShell().isDisposed()) {
+                                transferred.add(writing.path);
+                                if (!report.isEmpty()) {
+                                    if (MessageDialog.openQuestion(getShell(), "Проверка после переноса",
+                                            report + "\n\nОтменить запись этого файла? Заимствования сохранятся."))
+                                        undoModule(file, prior, hash, writing.path);
+                                    return;
+                                }
+                                MessageDialog.openInformation(getShell(), "Изменения внесены",
+                                         "Изменения внесены в " + file.getProjectRelativePath()
+                                                + ". Новых ошибок в доступной диагностике Eclipse и EDT не найдено. Проверьте применимость расширения.");
+                                if (writing == selectedChange) replacementDraftButton.setEnabled(false);
+                            }
+                        });
+                        return Status.OK_STATUS;
+                    } catch (Exception ex) {
+                        Platform.getLog(Platform.getBundle(Activator.PLUGIN_ID))
+                                .error("Не удалось записать код в модуль расширения", ex);
+                        Display.getDefault().asyncExec(() -> {
+                            if (getShell() != null && !getShell().isDisposed()) {
+                                MessageDialog.openError(getShell(), "Ошибка переноса изменений", ex.getMessage());
+                            }
+                        });
+                        return new Status(IStatus.ERROR, Activator.PLUGIN_ID, "Не удалось записать черновик в расширение", ex);
+                    }
+                }
+            };
+            scheduleWrite(transfer);
+        }
+
+        private static List<BslMethodAnalyzer.MethodChange> replacementDrafts(Change change) {
+            if (!change.path.endsWith(".bsl") || change.modelUuid == null
+                    || !change.modelState.contains("аннотации перехвата разрешены")
+                    || change.modelState.contains("недоступен для расширения")
+                    || !change.modelState.contains("найден в расширении:")
+                    || change.modelState.contains("не сопоставлен")) return List.of();
+            return change.changedMethods.stream()
+                    .filter(method -> LocalMethods.eligible(method) || method.hasBaseMethod() && "Изменён".equals(method.change())
+                            && isDraftableRecommendation(method)
+                            && method.sourceDeclarationCount() == 1 && !method.sourceAsync()
+                            && !method.sourceText().isBlank()
+                            // A complete &Вместо method keeps its own preprocessor
+                            // structure intact. Only the local &ИзменениеИКонтроль
+                            // patch renderer must reject edits across preprocessor blocks.
+                            && (!isChangeControlRecommendation(method)
+                                    || !hasPreprocessorStructure(method.sourceText()))
+                            && (targetSignatureMatches(change, method) || sourceAndBaseSignaturesMatch(method)))
+                    .filter(method -> change.changedMethods.stream()
+                            .filter(other -> other.name().equalsIgnoreCase(method.name()))
+                            .count() == 1)
+                    .toList();
+        }
+
+        private static boolean isDraftableRecommendation(BslMethodAnalyzer.MethodChange method) {
+            return isInsteadRecommendation(method)
+                    || isChangeControlRecommendation(method)
+                    || method.recommendation().startsWith("Добавлен только префикс/суффикс тела:")
+                    || method.recommendation().startsWith("Добавлен код до и после типового тела:");
+        }
+
+        private static boolean isInsteadRecommendation(BslMethodAnalyzer.MethodChange method) {
+            return method.recommendation().startsWith("Существенно изменено тело метода: рассмотрите &Вместо");
+        }
+
+        private static boolean isChangeControlRecommendation(BslMethodAnalyzer.MethodChange method) {
+            return method.recommendation().contains("предпочтительна &ИзменениеИКонтроль");
+        }
+
+        private static void appendBoundaryDrafts(StringBuilder text, BslMethodAnalyzer.MethodChange method,
+                String marker, String handlerPrefix) {
+            int originalAt = findSubsequence(method.sourceBodyStatements(), method.baseBodyStatements());
+            if (originalAt < 0) return;
+            int prefixEnd = originalAt;
+            int suffixStart = originalAt + method.baseBodyStatements().size();
+            if (prefixEnd > 0) appendBoundaryHandler(text, method, handlerPrefix, marker, "Перед",
+                    method.sourceBodyStatements().subList(0, prefixEnd));
+            if (suffixStart < method.sourceBodyStatements().size()) appendBoundaryHandler(text, method, handlerPrefix, marker,
+                    "После", method.sourceBodyStatements().subList(suffixStart, method.sourceBodyStatements().size()));
+        }
+
+        private static void appendBoundaryHandler(StringBuilder text, BslMethodAnalyzer.MethodChange method,
+                String handlerPrefix, String marker, String annotation, List<String> fragment) {
+            if (fragment.isEmpty() || method.sourceFunction()) return;
+            String suffix = "Перед".equals(annotation) ? "До" : "После";
+            String handlerName = handlerPrefix + method.name() + suffix;
+            for (String directive : method.sourceExecutionDirectives()) text.append(canonicalDirective(directive)).append('\n');
+            text.append('&').append(annotation).append("(\"").append(method.name()).append("\")\n")
+                    .append("Процедура ").append(handlerName).append('(')
+                    .append(String.join(", ", method.sourceParameterDeclarations())).append(')')
+                    .append(method.sourceExported() ? " Экспорт" : "").append('\n')
+                    .append("    // ").append(marker).append('\n');
+            for (String statement : fragment) {
+                for (String line : statement.split("\\R", -1))
+                    text.append("    ").append(line).append('\n');
+            }
+            text.append("    // ").append(marker).append('\n')
+                    .append("КонецПроцедуры\n\n");
+        }
+
+        private static int findSubsequence(List<String> values, List<String> sequence) {
+            if (sequence.isEmpty() || sequence.size() > values.size()) return -1;
+            int found = -1;
+            for (int i = 0; i <= values.size() - sequence.size(); i++) {
+                if (!values.subList(i, i + sequence.size()).equals(sequence)) continue;
+                if (found >= 0) return -1;
+                found = i;
+            }
+            return found;
+        }
+
+        private static boolean hasPreprocessorStructure(String methodText) {
+            return Pattern.compile("(?im)^\\s*#(?:Если|ИначеЕсли|Иначе|КонецЕсли)\\b")
+                    .matcher(methodText).find();
+        }
+
+        private static boolean targetSignatureMatches(Change change, BslMethodAnalyzer.MethodChange sourceMethod) {
+            if (change.modelObject == null || !change.modelState.contains("аннотации перехвата разрешены")
+                    || change.modelState.contains("недоступен для расширения")
+                    || !change.modelState.contains("найден в расширении:")) return false;
+            try {
+                Object module = moduleFromObject(change.modelObject, change.path);
+                // A borrowed form can exist without a BSL module. In that case
+                // compare the source and base signatures already read from Git;
+                // draft generation separately rejects signature/directive changes.
+                if (module == null) return sourceAndBaseSignaturesMatch(sourceMethod);
+                var bslBundle = Platform.getBundle("com._1c.g5.v8.dt.bsl");
+                if (bslBundle == null) return false;
+                Class<?> moduleType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Module");
+                Class<?> methodType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Method");
+                Class<?> functionType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Function");
+                Class<?> formalParamType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.FormalParam");
+                Class<?> pragmaType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Pragma");
+                if (!moduleType.isInstance(module)) return false;
+                @SuppressWarnings("unchecked")
+                List<Object> methods = (List<Object>) moduleType.getMethod("getMethods").invoke(module);
+                Object targetMethod = null;
+                for (Object method : methods) {
+                    String name = (String) methodType.getMethod("getName").invoke(method);
+                    if (!name.equalsIgnoreCase(sourceMethod.name())) continue;
+                    if (targetMethod != null) return false;
+                    targetMethod = method;
+                }
+                if (targetMethod == null || functionType.isInstance(targetMethod) != sourceMethod.sourceFunction())
+                    return false;
+                if ((boolean) methodType.getMethod("isExport").invoke(targetMethod) != sourceMethod.sourceExported()
+                        || (boolean) methodType.getMethod("isAsync").invoke(targetMethod) != sourceMethod.sourceAsync())
+                    return false;
+                @SuppressWarnings("unchecked")
+                List<Object> parameters = (List<Object>) methodType.getMethod("getFormalParams").invoke(targetMethod);
+                List<String> parameterModes = new ArrayList<>();
+                for (Object parameter : parameters) parameterModes.add(parameterDescriptor(formalParamType, parameter));
+                if (!parameterModes.equals(sourceMethod.sourceParameterModes())) return false;
+                @SuppressWarnings("unchecked")
+                List<Object> pragmas = (List<Object>) methodType.getMethod("getPragmas").invoke(targetMethod);
+                return executionDirectiveNames(pragmas, pragmaType)
+                        .equals(sourceMethod.sourceExecutionDirectives());
+            } catch (Exception ex) {
+                return false;
+            }
+        }
+
+        private static boolean sourceAndBaseSignaturesMatch(BslMethodAnalyzer.MethodChange method) {
+            String base = method.baseDescription().strip();
+            String source = method.sourceDescription().strip();
+            return !base.isBlank() && base.equals(source);
+        }
+
         private static String extensionGuidance(Change change) {
+            if (change.properties != null) return change.properties.description();
             if (!change.path.endsWith(".bsl"))
                 return "Для этого типа файла правила переноса BSL неприменимы; требуется отдельный анализ метаданных или формы.";
             StringBuilder guidance = new StringBuilder();
@@ -1168,6 +2554,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 guidance.append("Объект уже найден в расширении; это подтверждает только наличие объекта, не способ переноса кода. ");
             else
                 guidance.append("Статус объекта в расширении требует проверки. ");
+            if (change.modelState.contains("недоступен для расширения"))
+                guidance.append("EDT считает этот тип объекта недоступным для расширения в целевом проекте; перенос BSL заблокирован. ");
             if (change.modelState.contains("аннотации перехвата не разрешены"))
                 guidance.append("По настройкам платформы/совместимости EDT аннотации перехвата недоступны. ");
             else if (change.modelState.contains("аннотации перехвата разрешены"))
@@ -1177,7 +2565,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             else guidance.append(change.methodAnalysis).append(" ");
             guidance.append("Для каждого изменённого метода нужно отдельно выбрать способ расширения и проверить контекст вызова. "
                     + "&Перед и &После сохраняют вызов типового метода; &Вместо заменяет его; "
-                    + "&ИзменениеИКонтроль требует согласованных #Вставить/#Удалить маркеров и контрольной версии типового кода. "
+                    + "&ИзменениеИКонтроль требует согласованных #Вставка/#Удаление маркеров и контрольной версии типового кода. "
                     + "AST определяет изменённые методы, но применимость способа к типу модуля и ограничения объекта ещё нужно подтвердить в EDT. "
                     + "Плагин не применяет текстовый diff к модулю расширения автоматически.");
             return guidance.toString();
@@ -1186,35 +2574,95 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
         @Override
         protected void createButtonsForButtonBar(Composite parent) {
             createButton(parent, IDialogConstants.CANCEL_ID, "Закрыть", true);
-            createButton(parent, IDialogConstants.CLIENT_ID + 1, "Создать ветку расширения…", false)
-                    .setEnabled(extensionBranch != null && !extensionBranch.equals(target.ref));
+            boolean branchExists = localExtensionBranchExists();
+            boolean branchIsCurrent = extensionBranch != null && extensionBranch.equals(currentTargetBranch());
+            String branchAction = branchExists
+                    ? branchIsCurrent ? "Целевая ветка уже открыта" : "Открыть существующую ветку…"
+                    : "Создать ветку расширения…";
+            createBranchButton = createButton(parent, IDialogConstants.CLIENT_ID + 1, branchAction, false);
+            createBranchButton.setEnabled(extensionBranch != null && !branchIsCurrent
+                    && (branchExists || target.ref.equals(currentTargetBranch())));
+            if (extensionBranch != null && branchExists && !branchIsCurrent)
+                createBranchButton.setToolTipText("Локальная ветка уже существует: " + extensionBranch
+                        + ". Мастер откроет её вместо создания новой.");
             long missing = changes.stream().filter(AnalyzeBranchChangesHandler::isAdoptableMissing)
                     .map(c -> c.modelUuid).distinct().count();
             borrowButton = createButton(parent, IDialogConstants.CLIENT_ID + 2, "Заимствовать объекты…", false);
-            borrowButton.setEnabled(extensionBranch != null && extensionBranch.equals(target.ref) && missing > 0);
+            borrowButton.setEnabled(extensionBranch != null && extensionBranch.equals(currentTargetBranch()) && missing > 0);
+            replacementDraftButton = createButton(parent, IDialogConstants.CLIENT_ID + 3,
+                    "Редактировать и перенести код…", false);
+            replacementDraftButton.setEnabled(false);
+            // createDialogArea selects the first row before SWT creates the
+            // button bar. Re-evaluate the selected change now, when the buttons
+            // exist; otherwise all buttons stay disabled until a row is clicked.
+            if (selectedChange != null) showDiff(selectedChange);
         }
 
         @Override
         protected void buttonPressed(int buttonId) {
+            if (buttonId == IDialogConstants.CLIENT_ID + 3) {
+                if (selectedChange == null || writingFile) return;
+                String marker = taskMarker();
+                if (selectedChange.properties != null) {
+                    applySelectedDraft(selectedChange.properties.description(), null);
+                    return;
+                }
+                String initialCode = marker == null ? "" : renderTransferCode(selectedChange, marker);
+                if (initialCode.isBlank()) return;
+                try {
+                    if (selectedTargetFile == null || !fileHash(selectedTargetFile).equals(selectedTargetHash))
+                        throw new IOException("Модуль изменился. Обновите план.");
+                    String module = "";
+                    if (selectedTargetFile.exists()) {
+                        try (var input = selectedTargetFile.getContents()) {
+                            module = new String(input.readAllBytes(), Charset.forName(selectedTargetFile.getCharset()))
+                                    .replaceFirst("^\\ufeff", "");
+                        }
+                    }
+                    var plan = ControlledMerge.prepare(module, initialCode, selectedChange.changedMethods);
+                    DraftEditorDialog editor = new DraftEditorDialog(getShell(), marker, plan.preview());
+                    if (editor.open() == Window.OK) applySelectedDraft(editor.getDraftCode(), plan);
+                } catch (Exception ex) {
+                    MessageDialog.openError(getShell(), "Сверка с расширением", describeFailure(ex));
+                }
+                return;
+            }
             if (buttonId == IDialogConstants.CLIENT_ID + 1) {
                 try {
                     String current = currentBranch(gitRoot).ref;
+                    boolean branchExists = listBranches(gitRoot).contains(extensionBranch);
+                    if (branchExists && !extensionBranch.equals(current)) {
+                        if (!MessageDialog.openConfirm(getShell(), "Открыть ветку расширения",
+                                "Ветка " + extensionBranch + " уже существует. Открыть её вместо создания новой?"))
+                            return;
+                        switchBranch(false);
+                        createBranchButton.setEnabled(false);
+                        createBranchButton.setText("Целевая ветка уже открыта");
+                        if (borrowButton != null && !borrowButton.isDisposed())
+                            borrowButton.setEnabled(missingCount() > 0);
+                        setMessage("Открыта существующая ветка " + extensionBranch
+                                + ". Повторите анализ, чтобы обновить план на её состоянии.");
+                        MessageDialog.openInformation(getShell(), "Ветка расширения открыта",
+                                "Открыта существующая ветка " + extensionBranch
+                                        + ". Повторите анализ, чтобы обновить план переноса.");
+                        return;
+                    }
+                    if (branchExists) {
+                        createBranchButton.setEnabled(false);
+                        createBranchButton.setText("Целевая ветка уже открыта");
+                        setMessage("Целевая ветка уже открыта: " + extensionBranch);
+                        return;
+                    }
                     if (!target.ref.equals(current)) {
                         MessageDialog.openError(getShell(), "Создать ветку расширения",
                                 "Текущая ветка изменилась после анализа: " + current
                                         + ". Повторите анализ, чтобы создать ветку от актуального HEAD.");
                         return;
                     }
-                    String currentHead = runGit(gitRoot, "rev-parse", "HEAD").trim();
+                    String currentHead = LocalGit.commit(gitRoot, "HEAD");
                     if (!targetCommit.equals(currentHead)) {
                         MessageDialog.openError(getShell(), "Создать ветку расширения",
                                 "HEAD изменился после анализа. Повторите анализ, чтобы создать ветку от проверенной версии.");
-                        return;
-                    }
-                    String dirty = runGit(gitRoot, "status", "--porcelain", "--untracked-files=normal");
-                    if (!dirty.isBlank()) {
-                        MessageDialog.openError(getShell(), "Создать ветку расширения",
-                                "В рабочем дереве есть локальные изменения. Сначала сохраните или уберите их, затем повторите анализ.");
                         return;
                     }
                     if (listBranches(gitRoot).contains(extensionBranch)) {
@@ -1225,11 +2673,14 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                     if (!MessageDialog.openConfirm(getShell(), "Создать ветку расширения",
                             "Создать локальную ветку " + extensionBranch + " от текущей ветки " + target.ref + "?"))
                         return;
-                    runGit(gitRoot, "switch", "-c", extensionBranch);
+                    switchBranch(true);
                     MessageDialog.openInformation(getShell(), "Создать ветку расширения",
                             "Создана ветка " + extensionBranch + " от " + target.ref
-                                    + ". Рабочее дерево переключено на новую ветку.");
-                    close();
+                                    + ". Рабочее дерево переключено на новую ветку. Можно продолжить перенос в этом окне.");
+                    createBranchButton.setEnabled(false);
+                    if (borrowButton != null && !borrowButton.isDisposed())
+                        borrowButton.setEnabled(missingCount() > 0);
+                    setMessage("Целевая ветка: " + extensionBranch + ". Выберите следующий шаг переноса.");
                 } catch (Exception ex) {
                     MessageDialog.openError(getShell(), "Создать ветку расширения",
                             "Не удалось создать ветку: " + ex.getMessage());
@@ -1248,12 +2699,6 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                                 "Сначала создайте и откройте целевую ветку " + extensionBranch + ".");
                         return;
                     }
-                    String dirty = runGit(gitRoot, "status", "--porcelain", "--untracked-files=normal");
-                    if (!dirty.isBlank()) {
-                        MessageDialog.openError(getShell(), "Заимствование объектов",
-                                "Рабочее дерево не чистое. Сохраните изменения и повторите анализ перед заимствованием.");
-                        return;
-                    }
                     StringBuilder names = new StringBuilder();
                     for (Change change : missing) names.append("\n• ")
                             .append(change.modelState.substring(0, change.modelState.indexOf(';')));
@@ -1265,25 +2710,33 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                         @Override protected IStatus run(IProgressMonitor monitor) {
                             monitor.beginTask("Заимствование объектов", missing.size());
                             try {
+                                if (!extensionBranch.equals(currentBranch(gitRoot).ref)
+                                        || !targetCommit.equals(LocalGit.commit(gitRoot, "HEAD")))
+                                    throw new IOException("Ветка или HEAD изменились. Повторите анализ.");
+                                if (!LocalGit.dirty(gitRoot).isEmpty())
+                                    throw new IOException("Рабочее дерево содержит изменения. Сохраните их и повторите анализ.");
+                                Set<String> before = errors();
                                 borrowObjects(extensionProject, missing, monitor);
+                                String issues = checkBuild(before, monitor);
                                 Display.getDefault().asyncExec(() -> {
-                                    if (!getShell().isDisposed()) MessageDialog.openInformation(getShell(),
-                                            "Заимствование завершено", "EDT обработала " + missing.size()
-                                                    + " объект(а). Повторите анализ, чтобы проверить результат.");
+                                    if (getShell() == null || getShell().isDisposed()) return;
+                                    if (!issues.isEmpty()) MessageDialog.openWarning(getShell(), "Проверка заимствования",
+                                            "Объекты заимствованы. Проверьте диагностику до переноса:\n" + issues);
+                                    refreshPreviewAfterBorrow(missing.size());
                                 });
                                 return Status.OK_STATUS;
                             } catch (Exception ex) {
                                 if (ex instanceof InterruptedException) {
                                     Thread.currentThread().interrupt();
                                     Display.getDefault().asyncExec(() -> {
-                                        if (!getShell().isDisposed()) borrowButton.setEnabled(true);
+                                        if (getShell() != null && !getShell().isDisposed()) borrowButton.setEnabled(true);
                                     });
                                     return Status.CANCEL_STATUS;
                                 }
                                 Platform.getLog(Platform.getBundle(Activator.PLUGIN_ID))
                                         .error("Не удалось заимствовать объекты EDT", ex);
                                 Display.getDefault().asyncExec(() -> {
-                                    if (!getShell().isDisposed()) {
+                                    if (getShell() != null && !getShell().isDisposed()) {
                                         borrowButton.setEnabled(true);
                                         MessageDialog.openError(getShell(), "Ошибка заимствования",
                                                 "EDT не завершила заимствование: " + ex.getMessage());
@@ -1301,16 +2754,103 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             }
             super.buttonPressed(buttonId);
         }
+
+        private long missingCount() {
+            return changes.stream().filter(AnalyzeBranchChangesHandler::isAdoptableMissing)
+                    .map(c -> c.modelUuid).distinct().count();
+        }
+
+        private void switchBranch(boolean create) throws Exception {
+            try {
+                new org.eclipse.jface.dialogs.ProgressMonitorDialog(getShell()).run(true, false, monitor -> {
+                    monitor.beginTask("Проверка рабочего дерева и переключение ветки…", IProgressMonitor.UNKNOWN);
+                    try {
+                        if (!target.ref.equals(currentBranch(gitRoot).ref))
+                            throw new IOException("Текущая ветка изменилась. Обновите план.");
+                        LocalGit.checkout(gitRoot, extensionBranch, create, targetCommit);
+                    } catch (IOException ex) {
+                        throw new java.lang.reflect.InvocationTargetException(ex);
+                    } finally { monitor.done(); }
+                });
+            } catch (java.lang.reflect.InvocationTargetException ex) {
+                throw new IOException(ex.getCause().getMessage(),ex.getCause());
+            }
+        }
+
+        private String currentTargetBranch() {
+            try { return currentBranch(gitRoot).ref; }
+            catch (Exception ex) { return target.ref; }
+        }
+
+        private boolean localExtensionBranchExists() {
+            if (extensionBranch == null) return false;
+            try { return listBranches(gitRoot).contains(extensionBranch); }
+            catch (Exception ex) {
+                Platform.getLog(Platform.getBundle(Activator.PLUGIN_ID)).warn(
+                        "Не удалось проверить наличие целевой ветки " + extensionBranch, ex);
+                return false;
+            }
+        }
+
+        private void refreshPreviewAfterBorrow(int borrowedCount) {
+            if (getShell() == null || getShell().isDisposed()) return;
+            setMessage("EDT заимствовала объекты. Обновляю сведения модели…");
+            new Job("Обновление плана после заимствования") {
+                @Override protected IStatus run(IProgressMonitor monitor) {
+                    try {
+                        Path projectRoot = baseProject.getLocation().toFile().toPath().toAbsolutePath().normalize();
+                        String prefix = gitRoot.relativize(projectRoot).toString().replace('\\', '/');
+                        List<Change> refreshed = List.copyOf(enrichWithModels(baseProject, extensionProject,
+                                prefix, changes, monitor));
+                        if (monitor.isCanceled()) return Status.CANCEL_STATUS;
+                        Display.getDefault().asyncExec(() -> {
+                            if (getShell() == null || getShell().isDisposed()) return;
+                            try {
+                                Branch now = currentBranch(gitRoot);
+                                String head = LocalGit.commit(gitRoot, "HEAD");
+                                if (!targetCommit.equals(head) || !extensionBranch.equals(now.ref))
+                                    throw new IOException("Ветка изменилась во время заимствования.");
+                                MigrationPreviewDialog next = new MigrationPreviewDialog(getParentShell(), gitRoot,
+                                        now, head, diffBase, source, extensionBranch, baseProject,
+                                        extensionProject, refreshed);
+                                close();
+                                next.open();
+                            } catch (Exception ex) {
+                                MessageDialog.openError(getShell(), "Обновление плана",
+                                        "Объекты заимствованы, но не удалось обновить план: " + ex.getMessage()
+                                                + ". Запустите анализ повторно.");
+                                close();
+                            }
+                        });
+                        return Status.OK_STATUS;
+                    } catch (Exception ex) {
+                        Display.getDefault().asyncExec(() -> {
+                            if (getShell() != null && !getShell().isDisposed()) {
+                                borrowButton.setEnabled(false);
+                                setMessage("Заимствование завершено, но план не обновлён. Запустите анализ повторно.");
+                                MessageDialog.openError(getShell(), "Обновление плана после заимствования",
+                                        ex.getMessage());
+                            }
+                        });
+                        return new Status(IStatus.ERROR, Activator.PLUGIN_ID,
+                                "Не удалось обновить план после заимствования", ex);
+                    }
+                }
+            }.schedule();
+        }
     }
 
     private record Branch(String ref, String label) { }
 
     private record Change(String status, String path, String kind, String modelState, String diff,
-            UUID modelUuid, Object modelObject, String methodAnalysis) {
+            UUID modelUuid, Object modelObject, String methodAnalysis,
+            List<BslMethodAnalyzer.MethodChange> changedMethods, Map<Integer, List<String>> guards,
+            PropertyTransfer.Plan properties, String dependencies) {
     }
 
     private static boolean isAdoptableMissing(Change change) {
         return change.modelObject != null && change.modelState.contains("не найден")
-                && change.modelState.contains("EDT подтверждает возможность заимствования объекта");
+                && change.modelState.contains("EDT подтверждает возможность заимствования объекта")
+                && !change.modelState.contains("недоступен для расширения");
     }
 }
