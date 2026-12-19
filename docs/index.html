@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Перенос доработок в расширение 1С:EDT</title>
+<style>
+*{box-sizing:border-box}body{margin:0;border-top:6px solid #ffc63b;background:#f6f7fa;color:#192637;font:17px/1.6 system-ui,sans-serif}
+main{max-width:760px;margin:6vh auto;padding:24px}h1{font-size:clamp(28px,5vw,43px);line-height:1.15;letter-spacing:-.03em}h2{font-size:22px;margin-top:1.6em}
+small{font-weight:600;color:#45576a}a{color:#14539c;text-underline-offset:3px}li{margin-bottom:10px}
+section{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:16px;background:#fff;border:1px solid #ced5df;border-radius:10px}
+code{font-size:15px;overflow-wrap:anywhere;flex:1 1 350px}button{border:none;background:#173963;color:white;padding:11px 16px;font:inherit;border-radius:7px;cursor:pointer}
+footer{margin-top:30px;border-top:1px solid #ced5df;padding-top:16px;font-size:15px}
+</style>
+<main>
+<small>Плагин для 1С:EDT · Версия 0.2.0</small>
+<h1>Перенос доработок в расширение</h1>
+<p>Мастер сравнивает локальную ветку задачи с основной конфигурацией релиза, проверяет заимствование объектов и готовит редактируемый черновик BSL.</p>
+<h2>Адрес сайта обновлений</h2>
+<section><code id="url">https://l1pa88.github.io/edt-extension-migrator/</code><button type="button" aria-live="polite">Скопировать</button></section>
+<ol>
+<li>В EDT откройте <b>Справка → Установить новое ПО… → Добавить…</b> и вставьте адрес сайта.</li>
+<li>Раскройте категорию <b>Инструменты 1С:EDT</b> и выберите плагин. Проверьте источник. Сборка не подписана.</li>
+<li>Завершите установку, перезапустите EDT и выберите <b>Инструменты → Перенос доработок в расширение…</b></li>
+</ol>
+<h2>Установка на сервере</h2>
+<p>Если доступ к GitHub закрыт, <a href="edt-extension-migrator-0.2.0.zip">скачайте ZIP сайта обновлений</a> и перенесите его на сервер. В окне добавления выберите «Архив…». Распаковывать файл не нужно.</p>
+<p>Для работы нужен доступ на запись в свой клон и рабочую область. Плагин использует JGit из EDT. Если установка ПО в профиле запрещена, передайте архив администратору.</p>
+<footer>Проверено с библиотеками EDT 2025.2 · <a href="https://github.com/l1pa88/edt-extension-migrator">Исходный код и инструкция</a></footer>
+</main>
+<script>
+document.querySelector("button").onclick=async function(){
+try{await navigator.clipboard.writeText(document.querySelector("code").textContent);this.textContent="Скопировано"}
+catch{const range=document.createRange();range.selectNodeContents(document.querySelector("code"));window.getSelection().removeAllRanges();window.getSelection().addRange(range);this.textContent="Нажмите Ctrl+C"}
+}
+</script>
+</html>
