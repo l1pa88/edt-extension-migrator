@@ -32,6 +32,49 @@ final class Dependencies {
         return result;
     }
 
+    static Map<String,List<String>> graph(Map<String,List<BslMethodAnalyzer.MethodChange>> files) {
+        Map<String,String> changed=new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        Pattern common=Pattern.compile("(?:^|/)CommonModules/("+ID+")/Module\\.bsl$");
+        files.forEach((path,methods)->{
+            Matcher found=common.matcher(path);
+            if(found.find()) for (var method:methods) changed.put(found.group(1)+"."+method.name(),path);
+        });
+        Map<String,List<String>> result=new LinkedHashMap<>();
+        files.forEach((path,methods)->{
+            Set<String> targets=new LinkedHashSet<>();
+            for (var method:methods) {
+                Matcher call=CALL.matcher(SKIP.matcher(method.sourceText()).replaceAll(" "));
+                while(call.find()) {
+                    String dependency=changed.get(call.group(1)+"."+call.group(2));
+                    if (dependency!=null && !path.equals(dependency)) targets.add(dependency);
+                }
+            }
+            result.put(path,List.copyOf(targets));
+        });
+        return result;
+    }
+
+    static List<String> order(Map<String,List<String>> graph,Set<String> selected,Set<String> done)
+            throws IOException {
+        List<String> result=new ArrayList<>();
+        Set<String> left=new LinkedHashSet<>(selected);
+        left.removeAll(done);
+        while (!left.isEmpty()) {
+            int prior=left.size();
+            for (Iterator<String> it=left.iterator();it.hasNext();) {
+                String path=it.next();
+                List<String> required=graph.getOrDefault(path,List.of());
+                for(String file:required) if (!done.contains(file) && !selected.contains(file))
+                    throw new IOException("Отметьте также связанный модуль "+file);
+                if (required.stream().anyMatch(left::contains)) continue;
+                result.add(path);
+                it.remove();
+            }
+            if (prior==left.size()) throw new IOException("Циклические вызовы. Согласуйте перенос вручную: "+String.join(", ",left));
+        }
+        return result;
+    }
+
     String check(List<BslMethodAnalyzer.MethodChange> changes) {
         Set<String> missing = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (var change : changes) {

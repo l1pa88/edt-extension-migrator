@@ -155,7 +155,7 @@ final class BslMethodAnalyzer {
                 && left.parameterDeclarations.equals(right.parameterDeclarations);
     }
 
-    private static List<MethodChange> compareLexically(String baseText, String sourceText) {
+    static List<MethodChange> compareLexically(String baseText, String sourceText) {
         Map<String, List<MethodInfo>> oldMethods = byName(lexicalMethods(baseText));
         Map<String, List<MethodInfo>> newMethods = byName(lexicalMethods(sourceText));
         Set<String> names = new LinkedHashSet<>(oldMethods.keySet());
@@ -288,7 +288,7 @@ final class BslMethodAnalyzer {
         return text.toString();
     }
 
-    private static ParsedModule parse(String text) throws Exception {
+    private static synchronized ParsedModule parse(String text) throws Exception {
         Object parserInstance = parser();
         Object parseResult = parserInstance.getClass().getMethod("parse", java.io.Reader.class)
                 .invoke(parserInstance, new StringReader(text == null ? "" : text.replaceFirst("^\ufeff", "")));
@@ -354,19 +354,59 @@ final class BslMethodAnalyzer {
     }
 
     private static String syntaxErrorDetails(Object parseResult) {
-        try {
-            List<?> errors = asList(parseResult.getClass().getMethod("getSyntaxErrors").invoke(parseResult));
-            List<String> details = new ArrayList<>();
-            for (Object error : errors) {
-                Object message = error.getClass().getMethod("getSyntaxErrorMessage").invoke(error);
-                String description = (String) message.getClass().getMethod("getMessage").invoke(message);
-                int line = (int) error.getClass().getMethod("getStartLine").invoke(error);
-                details.add("строка " + line + ": " + description);
-                if (details.size() >= 5) break;
+        List<String> details=new ArrayList<>();
+        for (var node:((org.eclipse.xtext.parser.IParseResult)parseResult).getSyntaxErrors()) {
+            var message=node.getSyntaxErrorMessage();
+            if (message!=null) details.add("строка "+node.getStartLine()+": "+message.getMessage());
+            if (details.size()==5) break;
+        }
+        return details.isEmpty() ? "Синтаксическая ошибка BSL" : String.join("; ",details);
+    }
+
+    private static MethodInfo isolated(String text) throws Exception {
+        ParsedModule result=parse(text);
+        if (result.syntaxErrors || result.methods.size()!=1)
+            throw new java.io.IOException("Не удалось проверить метод BSL. "+result.syntaxErrorDetails);
+        return result.methods.get(0);
+    }
+
+    static void validateDraft(String module,String marker) throws Exception {
+        BslChecks.structure(module,marker);
+        Set<String> seen=new LinkedHashSet<>();
+        for (boolean after:List.of(false,true)) {
+            String projection=BslChecks.project(module,after);
+            if (seen.add(projection)) {
+                ParsedModule parsed=parse(projection);
+                if (parsed.syntaxErrors)
+                    throw new java.io.IOException("Проверка "+(after?"итогового":"контролируемого")
+                            +" модуля BSL. "+parsed.syntaxErrorDetails);
+                // Standalone Xtext may omit inactive #Если branches. Parse every method in isolation too.
+                for (String body:BslChecks.methods(projection)) if (seen.add(body)) isolated(body);
             }
-            return String.join("; ", details);
-        } catch (ReflectiveOperationException | LinkageError ignored) {
-            return "Подробности синтаксических ошибок получить не удалось.";
+        }
+    }
+
+    static void verifyChanges(String base,String next,List<MethodChange> changes) throws Exception {
+        if (!BslChecks.outside(base).equals(BslChecks.outside(next)))
+            throw new java.io.IOException("Есть изменения вне методов. Требуется ручной перенос модуля.");
+        Map<String,List<MethodInfo>> left=byName(lexicalMethods(base)), right=byName(lexicalMethods(next));
+        for (var change:changes) {
+            String name=change.name.toLowerCase(Locale.ROOT);
+            if (left.getOrDefault(name,List.of()).size()>1 || right.getOrDefault(name,List.of()).size()>1)
+                throw new java.io.IOException("Повторное объявление метода "+change.name);
+            if (change.newLine<1) throw new java.io.IOException("Удалён метод "+change.name+". Проверьте его вызовы.");
+            MethodInfo current=isolated(change.sourceText);
+            if (!current.name.equalsIgnoreCase(change.name) || !current.parameterModes.equals(change.sourceParameterModes)
+                    || current.exported!=change.sourceExported || current.async!=change.sourceAsync
+                    || current.function!=change.sourceFunction)
+                throw new java.io.IOException("Неоднозначная сигнатура "+change.name);
+            if (change.hasBaseMethod) {
+                MethodInfo original=isolated(change.baseText);
+                if (!original.name.equalsIgnoreCase(current.name) || original.async!=current.async
+                        || original.exported!=current.exported || original.function!=current.function
+                        || !original.parameterModes.equals(current.parameterModes))
+                    throw new java.io.IOException("Изменена сигнатура "+change.name);
+            }
         }
     }
 
@@ -464,10 +504,15 @@ final class BslMethodAnalyzer {
         List<String> newStatements = after.bodyStatements;
         if (oldStatements.equals(newStatements))
             return "Тело метода по AST не изменилось: переносить код тела не нужно; проверьте изменение сигнатуры или директив.";
+        if (before.bodyStatements.stream().anyMatch(x -> x.stripLeading().startsWith("#"))
+                || after.bodyStatements.stream().anyMatch(x -> x.stripLeading().startsWith("#")))
+            return "Возможна зависимость от препроцессора: предпочтительна &ИзменениеИКонтроль.";
         if (oldStatements.isEmpty() || newStatements.isEmpty())
-            return "Структуру тела по AST определить недостаточно: требуется ручной выбор способа расширения.";
+            return "Изменено всё тело: предпочтительна &ИзменениеИКонтроль.";
         int insertion = indexOfSubsequence(newStatements, oldStatements);
         if (insertion >= 0) {
+            if (newStatements.lastIndexOf(oldStatements.get(0))!=insertion)
+                return "Повторяющийся фрагмент: предпочтительна &ИзменениеИКонтроль.";
             int beforeCount = insertion;
             int afterCount = newStatements.size() - insertion - oldStatements.size();
             if (beforeCount == 0 && afterCount == 0)
@@ -492,7 +537,7 @@ final class BslMethodAnalyzer {
             if (after.function || shared || control.matcher(fragment).find()
                     || afterCount > 0 && control.matcher(original).find()
                     || before.parameterModes.stream().anyMatch(p -> p.contains(":true:"))
-                    || fragment.contains("#") || beforeCount > 0 && afterCount > 0)
+                    || fragment.contains("#") || fragment.contains("|") || fragment.contains("//") || beforeCount > 0 && afterCount > 0)
                 return "Возможна зависимость от контекста метода: предпочтительна &ИзменениеИКонтроль.";
             if (!after.function && (beforeCount == 0 || afterCount == 0)) {
                 String annotation = beforeCount > 0 ? "&Перед" : "&После";

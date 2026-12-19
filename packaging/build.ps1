@@ -17,7 +17,8 @@ Get-Content "$Edt/configuration/org.eclipse.equinox.simpleconfigurator/bundles.i
     $parts = $_.Split(',')
     if ($parts.Length -ne 5) {throw "Invalid entry $_"}
     $uri = [uri]::new([uri]::new("$Edt/"),$parts[2])
-    $bundles[$parts[0]] = $uri.LocalPath
+    if (!$bundles.ContainsKey($parts[0])) { $bundles[$parts[0]] = $uri.LocalPath }
+    else { $bundles[$parts[0]+":"+ $parts[1]] = $uri.LocalPath }
     if ($parts[0] -notmatch '^(org\.eclipse\.(equinox|core|osgi|ecf|compare\.core)|org\.apache\.|org\.osgi\.|org\.tukaani\.|org\.sat4j\.|org\.slf4j\.|org\.bouncycastle\.|bc|com\.google\.|javax\.|jakarta\.|com\.ibm\.icu)') {return}
     if ($parts[0] -match '(\.ui($|\.)|\.externaltools|\.http\.jetty|\.jsp\.|\.httpclient5\.win32)') {return}
     $parts[2] = $uri.AbsoluteUri
@@ -43,7 +44,7 @@ Invoke-JdkTool javac (@('-proc:none','-encoding','UTF-8','--release','17','-cp',
 New-Item -ItemType Directory "$work/tests" | Out-Null
 Invoke-JdkTool javac (@('-proc:none','-encoding','UTF-8','--release','17','-cp',"@$work/cp.txt",'-d',"$work/tests") + (Get-ChildItem src,tests -Recurse -Filter *.java).FullName)
 ('"'+("$work/tests;"+($cp -join ';')).Replace('\','/')+'"') | Set-Content "$work/testcp.txt" -Encoding utf8NoBOM
-foreach ($test in 'TransferTest','LocalGitTest') {
+foreach ($test in 'TransferTest','LocalGitTest','TaskUpdateTest') {
     Invoke-JdkTool java @('-cp',"@$work/testcp.txt","$id.$test")
 }
 Invoke-JdkTool jar @('cfm',"$source/plugins/$($id)_$version.jar",'META-INF/MANIFEST.MF','-C',"$work/classes",'.','plugin.xml')

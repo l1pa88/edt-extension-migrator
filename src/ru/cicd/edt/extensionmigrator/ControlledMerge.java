@@ -23,10 +23,18 @@ final class ControlledMerge {
     static Plan prepare(String module, String draft, List<BslMethodAnalyzer.MethodChange> methods) throws IOException {
         Matcher found = HANDLER.matcher(module);
         int start = -1;
+        String oldKind = "";
+        Matcher incomingAnnotation=HANDLER.matcher(draft);
+        if (!incomingAnnotation.find()) return new Plan(draft,"");
+        String kind=incomingAnnotation.group(1);
         while (found.find()) {
             String name = found.group(2);
             if (methods.stream().noneMatch(m -> m.name().equalsIgnoreCase(name))) continue;
-            if (start >= 0 || methods.size() != 1 || !found.group(1).equalsIgnoreCase("ИзменениеИКонтроль"))
+            oldKind=found.group(1);
+            if ((kind.equalsIgnoreCase("Перед") && oldKind.equalsIgnoreCase("После"))
+                    || (kind.equalsIgnoreCase("После") && oldKind.equalsIgnoreCase("Перед"))) continue;
+            if (start >= 0 || methods.size() != 1 || !oldKind.equalsIgnoreCase(kind)
+                    || !Set.of("перед","после","изменениеиконтроль").contains(kind.toLowerCase(Locale.ROOT)))
                 throw new IOException("Уже есть перехват " + name + ". Для этого сочетания требуется ручное объединение.");
             start = found.start();
         }
@@ -34,12 +42,21 @@ final class ControlledMerge {
         Matcher end = END.matcher(module);
         Matcher annotation = HANDLER.matcher(draft);
         Matcher last = END.matcher(draft);
-        if (!end.find(start) || !annotation.find() || !annotation.group(1).equalsIgnoreCase("ИзменениеИКонтроль")
+        if (!end.find(start) || !annotation.find()
                 || !last.find(annotation.end())) throw new IOException("Не удалось сопоставить контролируемые методы.");
         if (!context(module,start).equals(context(draft,annotation.start())))
             throw new IOException("Условия компиляции или директивы существующего перехвата отличаются.");
         String original = module.substring(start, end.end());
         String incoming = draft.substring(annotation.start(), last.end());
+        if (!kind.equalsIgnoreCase("ИзменениеИКонтроль")) {
+            List<String> current=original.lines().toList(), added=incoming.lines().toList();
+            if (current.size()<3 || added.size()<4 || !current.subList(0,2).equals(added.subList(0,2))
+                    || Pattern.compile("(?iu)\\b(Возврат|Перейти|Return|Goto)\\b").matcher(original).find())
+                throw new IOException("Сигнатура или управление существующего обработчика требует ручной проверки.");
+            List<String> rows=new ArrayList<>(current);
+            rows.addAll(rows.size()-1,added.subList(2,added.size()-1));
+            return new Plan(String.join("\n",rows),original);
+        }
         Body old = parse(original), next = parse(incoming);
         if (!old.base.equals(next.base) || old.base.size() < 4)
             throw new IOException("Контролируемый код или сигнатура отличаются от релиза. Сначала обновите перехват.");
