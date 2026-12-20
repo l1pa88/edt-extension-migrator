@@ -70,12 +70,32 @@ public class WizardSmokeTest {
             session.events.add(new TransferSession.Event("Пропущено","Первая","Не выбрано",null));
             invoke(wizard,"report");
             check(((Table)field(wizard,"outcomes")).getItemCount()==1);
-            wizard.close();
+            var file=root.resolve(c.path());
+            Files.createDirectories(file.getParent());
+            Files.writeString(file,"Процедура Первая()\nКонецПроцедуры\n");
+            git.add().addFilepattern(".").call();
+            String base=git.commit().setAuthor("Test","test@example.org").setCommitter("Test","test@example.org").setMessage("base").call().name();
+            Files.writeString(file,"Процедура Первая()\n А = 1;\nКонецПроцедуры\n");
+            git.add().addFilepattern(".").call();
+            String tip=git.commit().setAuthor("Test","test@example.org").setCommitter("Test","test@example.org").setMessage("task").call().name();
+            var included=readChanges(root,base,tip,tip,"project",new org.eclipse.core.runtime.NullProgressMonitor());
+            var done=new TransferSession(input,tip,tip,"project","dev",included);
+            check(done.plan.complete() && done.plan.included.size()==1);
+            field(wizard,"session",done);
+            invoke(wizard,"show",0);
+            invoke(wizard,"buildTree");invoke(wizard,"show",1);
+            check(tree.getItem(0).getText().contains("Уже в основной конфигурации"));
+            check(((Label)field(wizard,"planInfo")).getText().contains("останутся без изменений"));
+            invoke(wizard,"buttonPressed",(Integer)field(wizard,"NEXT"));
+            check(wizard.getShell()==null || wizard.getShell().isDisposed());
             System.out.println("WizardSmokeTest OK");
         } finally {
             parent.dispose();display.dispose();
             try(var files=Files.walk(root)) {
-                for(var path:files.sorted(java.util.Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+                for(var path:files.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                    if (Files.isRegularFile(path)) path.toFile().setWritable(true);
+                    Files.deleteIfExists(path);
+                }
             }
         }
     }

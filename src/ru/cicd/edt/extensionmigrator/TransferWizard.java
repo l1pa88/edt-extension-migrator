@@ -109,7 +109,7 @@ final class TransferWizard extends TitleAreaDialog {
         setErrorMessage(null);setTitle("Шаг "+(page+1)+" из 5. "+TITLES[page]);
         setMessage(switch(page) {
             case 0 -> "Выберите локальную ветку задачи. Основой переноса служит текущая ветка проекта.";
-            case 1 -> "Отметьте объекты или отдельные методы. Выберите строку метода для изменения директивы.";
+            case 1 -> session.plan.complete()?"Все изменения уже есть в основной конфигурации. Нажмите «Готово» или «Назад» для выбора другой задачи.":session.plan.items.stream().allMatch(i->i.options.isEmpty())?"Выберите строку, чтобы увидеть причину и дальнейшие действия. Автоматический перенос недоступен.":"Отметьте объекты или отдельные методы. Выберите строку метода для изменения директивы.";
             case 2 -> "Сверьте каждый файл. Код разрешено редактировать внутри парных маркеров задачи.";
             case 3 -> "До нажатия кнопки применения рабочие файлы и ветки остаются без изменений.";
             default -> "Для перехода к ошибке EDT дважды щёлкните строку с маркером. Откат доступен до закрытия окна.";
@@ -122,10 +122,10 @@ final class TransferWizard extends TitleAreaDialog {
     private void navigation() {
         if (getButton(NEXT)==null) return;
         var next=getButton(NEXT);
-        next.setText(step==4?"Готово":step==3?session.reopen()?"Открыть и пересчитать":"Применить":step==0?"Построить план →":"Далее →");
+        next.setText(step==4 || step==1 && session.plan.complete()?"Готово":step==3?session.reopen()?"Открыть и пересчитать":"Применить":step==0?"Построить план →":"Далее →");
         next.setEnabled(switch(step) {
             case 0 -> root!=null && dev!=null && branches.getSelectionIndex()>=0 && extensions.getSelectionIndex()>=0;
-            case 1 -> session!=null && session.plan.items.stream().anyMatch(i->i.checked);
+            case 1 -> session!=null && (session.plan.complete() || session.plan.items.stream().anyMatch(i->i.checked));
             case 2 -> session.drafts.stream().allMatch(d->d.reviewed && d.problem.isBlank());
             case 3 -> session.extensionBranch!=null;
             default -> true;
@@ -352,6 +352,15 @@ final class TransferWizard extends TitleAreaDialog {
                 }
                 section.setExpanded(groups.isEmpty());
             }
+            if(!session.plan.included.isEmpty()) {
+                var section=row(null,"Уже в основной конфигурации · "+session.plan.included.size());
+                for(var c:session.plan.included) {
+                    var r=row(section,TransferPlan.module(c.path())+" · "+String.join(" / ",TransferPlan.parents(c.path())));
+                    r.setData(c);r.setText(1,"Перенос не нужен");
+                    if(first==null) first=r;
+                }
+                section.setExpanded(true);
+            }
             if(first!=null){tree.setSelection(first);showRow(first);}
             updateChecks();
         } finally {tree.setRedraw(true);}
@@ -375,7 +384,7 @@ final class TransferWizard extends TitleAreaDialog {
     private void updateChecks() {
         int count=0,total=0;
         for(var row:tree.getItems()){int[] n=refresh(row);count+=n[0];total+=n[1];}
-        planInfo.setText("Выбрано "+count+" из "+total+"  ·  Вручную "+(session.plan.items.size()-total)
+        planInfo.setText(session.plan.complete()?"Уже в "+session.target.ref()+" · "+session.plan.included.size()+"   —   ветка и файлы останутся без изменений":"Уже в релизе "+session.plan.included.size()+"  ·  Выбрано "+count+" из "+total+"  ·  Вручную "+(session.plan.items.size()-total)
                 +"  ·  Сравнение "+session.diffBase+" → "+session.source+"  ·  "+session.action());
         setErrorMessage(null);navigation();
     }
@@ -386,10 +395,15 @@ final class TransferWizard extends TitleAreaDialog {
                 way.setItems(i.options.stream().map(n->n.equals("Новый метод")?n:"&"+n).toArray(String[]::new));
                 way.select(i.options.indexOf(i.choice));way.setEnabled(i.options.size()>1);
             }
-            info.setText(i.file.path()+"\n\n"+i.note);
+            info.setText((i.options.isEmpty()?TransferPlan.guidance(i)+"\n\n":"")+i.file.path()+"\n\n"+i.note);
             planDiff.setText(TransferPlan.diff(i.file.diff()));
             if(i.method!=null) scroll(planDiff,i.label());
         } else if(row.getData() instanceof Change c) {
+            if(c.included()) {
+                info.setText("Перенос не нужен. "+c.methodAnalysis()+"\nНиже показаны изменения задачи относительно предка. В "+session.target.ref()+" они уже учтены.\n\n"+c.path());
+                planDiff.setText(TransferPlan.diff(c.diff()));
+                return;
+            }
             info.setText(c.dependencies()+"\n"+c.modelState());planDiff.setText("");
         } else {
             info.setText(row.getText()+"\nФлажок группы управляет выбором доступных дочерних элементов.");
@@ -614,6 +628,7 @@ final class TransferWizard extends TitleAreaDialog {
         switch(step) {
             case 0 -> analyze();
             case 1 -> {
+                if(session.plan.complete()){okPressed();return;}
                 if(!work(true,session::prepare))return;
                 show(2);selectDraft(0);
             }

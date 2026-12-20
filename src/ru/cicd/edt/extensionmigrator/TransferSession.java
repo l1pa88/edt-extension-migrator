@@ -252,6 +252,7 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         } catch(Exception ex) {
             events.add(new Event("Конфликт",stage,describeFailure(ex),null));
         }
+        for(var c:plan.included) events.add(new Event("Уже в релизе",c.path(),c.methodAnalysis(),null));
         for(var item:plan.items) if(!item.checked||!finished.contains(item.file.path())) {
             boolean conflict=item.options.isEmpty() && item.file.methodAnalysis()!=null
                     && item.file.methodAnalysis().contains("Трёхстороннее слияние конфликтует");

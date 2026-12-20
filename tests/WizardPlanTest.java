@@ -35,6 +35,8 @@ public class WizardPlanTest {
             String base=taskBase(root,chooseDiffBase(root),tip,null);
             var changes=LocalGit.changes(root,base,tip,args[2],null);
             check(!changes.isEmpty());
+            for(var c:readChanges(root,base,tip,head,args[2],new org.eclipse.core.runtime.NullProgressMonitor()))
+                System.out.println(c.path()+" included="+c.included());
             System.out.println("Git: "+current+" -> "+extensionBranchName(current,args[1])+", base "+base.substring(0,10));
             for(var c:changes) {
                 System.out.println(TransferPlan.parents(c.path())+" / "+TransferPlan.module(c.path()));

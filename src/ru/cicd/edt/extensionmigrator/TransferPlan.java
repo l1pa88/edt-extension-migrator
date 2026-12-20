@@ -70,10 +70,13 @@ final class TransferPlan {
 
     final List<Item> items=new ArrayList<>();
     final Map<String,Change> files=new LinkedHashMap<>();
+    final List<Change> included=new ArrayList<>();
+    boolean complete() {return !included.isEmpty() && items.isEmpty();}
     final List<Change> links=new ArrayList<>();
     TransferPlan(MigrationEngine engine) {
         for(var c:engine.changes) {
             files.put(c.path(),c);
+            if (c.included()) {included.add(c);continue;}
             if ("Связь".equals(c.status())) {links.add(c);continue;}
             boolean allowed=(isAdoptableMissing(c)||c.modelState().contains("найден в расширении:"))
                     && !c.modelState().contains("недоступен для расширения") && !c.path().contains("/Roles/");
@@ -92,6 +95,23 @@ final class TransferPlan {
                 }
             }
         }
+    }
+
+    static String guidance(Item i) {
+        var c=i.file;
+        String analysis=Objects.toString(c.methodAnalysis(),"");
+        if (analysis.startsWith("Трёхстороннее слияние конфликтует"))
+            return "Задача и релиз меняют одни и те же строки. Сверьте diff с модулем релиза и согласуйте правки в отдельной фича-ветке. Повторите анализ.";
+        if (analysis.startsWith("AST-анализ BSL недоступен"))
+            return analysis+"\nПроверьте синтаксис модуля и условия компиляции в EDT. После исправления обновите список на первом шаге и повторите анализ.";
+        if (c.path().contains("/Roles/")) return "Права автоматически не меняются. Сверьте изменения роли с правами релиза в EDT.";
+        if (c.modelUuid()==null || !(isAdoptableMissing(c)||c.modelState().contains("найден в расширении:")))
+            return "EDT не подтвердила доступность объекта. Проверьте проект расширения и заимствование объекта в EDT. Вернитесь на первый шаг и обновите список.";
+        if (c.modelState().contains("недоступен для расширения"))
+            return "Объект недоступен для расширения. Проверьте ограничения платформы и режим совместимости.";
+        if (i.method!=null) return "Не удалось подобрать безопасный перехват. "+i.method.recommendation()
+                +" Сверьте сигнатуру и условия компиляции с релизом. Перенесите метод отдельно в EDT.";
+        return "Мастер не сформировал черновик. Сверьте изменения ниже с основной конфигурацией и внесите нужные правки отдельно в EDT.";
     }
 
     List<Item> selected(String path) {

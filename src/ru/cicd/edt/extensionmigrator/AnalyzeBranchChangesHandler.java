@@ -108,7 +108,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 List<Change> unresolved = new ArrayList<>();
                 for (Change change : changes) unresolved.add(new Change(change.status, change.path, change.kind,
                         "Не удалось определить UUID объекта по изменённому файлу; требуется ручная проверка",
-                        change.diff, null, null, change.methodAnalysis, change.changedMethods, change.guards, change.properties, change.dependencies));
+                        change.diff, null, null, change.methodAnalysis, change.changedMethods, change.guards, change.properties, change.dependencies, change.included));
                 monitor.worked(750);
                 return unresolved;
             }
@@ -193,7 +193,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                     if (!interceptionStatus.isBlank()) methodAnalysis += "\n" + interceptionStatus;
                 }
                 result.add(new Change(change.status, change.path, change.kind, modelState, change.diff,
-                        modelUuid, baseObject, methodAnalysis, change.changedMethods, change.guards, change.properties, change.dependencies));
+                        modelUuid, baseObject, methodAnalysis, change.changedMethods, change.guards, change.properties, change.dependencies, change.included));
             }
             monitor.worked(250);
             return result;
@@ -1087,6 +1087,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             String kind = classify(path);
             String diff = file.diff();
             Map<Integer, List<String>> guards = new LinkedHashMap<>();
+            boolean included=false;
             String methodAnalysis = "";
             List<BslMethodAnalyzer.MethodChange> changedMethods = List.of();
             if (path.endsWith(".bsl")) {
@@ -1102,6 +1103,9 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                             methodAnalysis = "Трёхстороннее слияние конфликтует: основной проект целевой ветки "
                                     + "и feature-ветка изменили пересекающиеся участки. Черновик для файла не сформирован; "
                                     + "сначала требуется ручное согласование.";
+                        } else if (merged.text().replace("\r\n","\n").equals(targetText.replace("\r\n","\n"))) {
+                            included=true;
+                            methodAnalysis="После трёхстороннего слияния код основной конфигурации не изменился.";
                         } else {
                             BslMethodAnalyzer.Result taskAnalysis = BslMethodAnalyzer.compare(baseText, sourceText);
                             BslMethodAnalyzer.Result transferAnalysis = BslMethodAnalyzer.compare(targetText, merged.text());
@@ -1160,7 +1164,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 kind="Изменения прав роли — сверить вручную";
             }
             changes.add(new Change(status, path, kind, "Модель EDT не проверена", diff, null, null,
-                    methodAnalysis, changedMethods, guards, properties, review));
+                    methodAnalysis, changedMethods, guards, properties, review, included));
         }
         for (Change c:changes) requiredObjects.remove(c.path);
         requiredObjects.forEach((path,ref)->changes.add(new Change("Связь",path,
@@ -1915,7 +1919,12 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
     record Change(String status, String path, String kind, String modelState, String diff,
             UUID modelUuid, Object modelObject, String methodAnalysis,
             List<BslMethodAnalyzer.MethodChange> changedMethods, Map<Integer, List<String>> guards,
-            PropertyTransfer.Plan properties, String dependencies) {
+            PropertyTransfer.Plan properties, String dependencies, boolean included) {
+        Change(String status,String path,String kind,String modelState,String diff,UUID modelUuid,Object modelObject,
+                String methodAnalysis,List<BslMethodAnalyzer.MethodChange> changedMethods,Map<Integer,List<String>> guards,
+                PropertyTransfer.Plan properties,String dependencies) {
+            this(status,path,kind,modelState,diff,modelUuid,modelObject,methodAnalysis,changedMethods,guards,properties,dependencies,false);
+        }
     }
 
     static boolean isAdoptableMissing(Change change) {
