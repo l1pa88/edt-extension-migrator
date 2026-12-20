@@ -48,7 +48,7 @@ public class FormBindingsTest {
         var methods=BslMethodAnalyzer.compareLexically("",code.replace("Расш_",""));
         Map<Integer,List<String>> guards=new HashMap<>();
         for(var method:methods) guards.put(method.newLine(),List.of());
-        var parts=AnalyzeBranchChangesHandler.MigrationPreviewDialog.renderParts(methods,
+        var parts=AnalyzeBranchChangesHandler.MigrationEngine.renderParts(methods,
                 guards,prefix,"AFLT-1234",Map.of());
         Path dir=Files.createTempDirectory("handlers");
         try {

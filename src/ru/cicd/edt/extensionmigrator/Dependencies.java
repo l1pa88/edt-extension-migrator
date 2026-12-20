@@ -33,6 +33,12 @@ final class Dependencies {
     }
 
     static Map<String,List<String>> graph(Map<String,List<BslMethodAnalyzer.MethodChange>> files) {
+        try {return graph(files,files);}
+        catch(IOException impossible) { throw new IllegalStateException(impossible); }
+    }
+
+    static Map<String,List<String>> graph(Map<String,List<BslMethodAnalyzer.MethodChange>> files,
+            Map<String,List<BslMethodAnalyzer.MethodChange>> selected) throws IOException {
         Map<String,String> changed=new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         Pattern common=Pattern.compile("(?:^|/)CommonModules/("+ID+")/Module\\.bsl$");
         files.forEach((path,methods)->{
@@ -40,17 +46,24 @@ final class Dependencies {
             if(found.find()) for (var method:methods) changed.put(found.group(1)+"."+method.name(),path);
         });
         Map<String,List<String>> result=new LinkedHashMap<>();
-        files.forEach((path,methods)->{
+        for(var entry:selected.entrySet()) {
+            var path=entry.getKey();
+            var methods=entry.getValue();
             Set<String> targets=new LinkedHashSet<>();
             for (var method:methods) {
                 Matcher call=CALL.matcher(SKIP.matcher(method.sourceText()).replaceAll(" "));
                 while(call.find()) {
                     String dependency=changed.get(call.group(1)+"."+call.group(2));
-                    if (dependency!=null && !path.equals(dependency)) targets.add(dependency);
+                    if (dependency!=null && !path.equals(dependency)) {
+                        if(selected.containsKey(dependency) && selected.get(dependency).stream()
+                                .noneMatch(m->m.name().equalsIgnoreCase(call.group(2))))
+                            throw new IOException("Отметьте связанный метод "+call.group(1)+"."+call.group(2)+".");
+                        targets.add(dependency);
+                    }
                 }
             }
             result.put(path,List.copyOf(targets));
-        });
+        }
         return result;
     }
 

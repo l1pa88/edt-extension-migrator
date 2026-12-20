@@ -63,6 +63,11 @@ final class TaskUpdate {
     }
 
     static Draft prepare(Path history,String module,String marker,List<Part> parts,PropertyTransfer.Plan form) throws Exception {
+        return prepare(history,module,marker,parts,form,false);
+    }
+
+    static Draft prepare(Path history,String module,String marker,List<Part> parts,PropertyTransfer.Plan form,
+            boolean resolveOverlap) throws Exception {
         String actual=lf(module);
         Pattern tag=Pattern.compile("(?im)^\\h*//\\h*"+Pattern.quote(marker)+"\\h*$");
         boolean repeat=tag.matcher(actual).find();
@@ -93,6 +98,12 @@ final class TaskUpdate {
         if (repeat) {
             if (previous.generated.equals(result)) throw new IOException("Изменения задачи уже перенесены. Ручные правки сохранены.");
             result=LocalGit.merge(actual,previous.generated,result,null);
+            if (result==null && resolveOverlap) {
+                // A manual resolution can replace only this task's paired regions.
+                ControlledMerge.protect(previous.generated,actual,marker);
+                ControlledMerge.protect(previous.generated,next.generated,marker);
+                result=next.generated;
+            }
             if (result==null) throw new IOException("Новая версия задачи пересекается с ручными правками или другой задачей. Модуль сохранён без изменений.");
             if (tag.matcher(result).results().count()!=tag.matcher(next.generated).results().count())
                 throw new IOException("Количество блоков задачи после слияния не совпадает. Сверьте изменения вручную.");

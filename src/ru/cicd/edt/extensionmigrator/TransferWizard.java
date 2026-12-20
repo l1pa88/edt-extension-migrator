@@ -1,0 +1,625 @@
+package ru.cicd.edt.extensionmigrator;
+
+import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.List;
+import java.util.regex.Pattern;
+import org.eclipse.core.resources.*;
+import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.jface.dialogs.*;
+import org.eclipse.jface.resource.JFaceResources;
+import org.eclipse.swt.SWT;
+import org.eclipse.swt.custom.*;
+import org.eclipse.swt.graphics.*;
+import org.eclipse.swt.layout.*;
+import org.eclipse.swt.widgets.*;
+import org.eclipse.ui.PlatformUI;
+import org.eclipse.ui.ide.IDE;
+import static ru.cicd.edt.extensionmigrator.AnalyzeBranchChangesHandler.*;
+import ru.cicd.edt.extensionmigrator.TransferPlan.Item;
+import ru.cicd.edt.extensionmigrator.TransferSession.Draft;
+
+final class TransferWizard extends TitleAreaDialog {
+    private static final String[] TITLES={"Источник и расширение","План переноса","Согласование изменений","Применение","Результат"};
+    private static final int BACK=IDialogConstants.CLIENT_ID+1, NEXT=BACK+1, UNDO=NEXT+1;
+    private final StackLayout stack=new StackLayout();
+    private final Composite[] pages=new Composite[5];
+    private final IProject initial;
+    private Composite body;
+    private Label route,sourceInfo,planInfo,reviewInfo,summary;
+    private Combo projects,extensions,branches,draftList,way;
+    private Text search,info,confirmation,resultInfo;
+    private Tree tree;
+    private TreeEditor cell;
+    private StyledText release,diff,result,planDiff;
+    private Table outcomes;
+    private Button confirm,showCurrent;
+    private int step;
+    private final Map<String,IProject> main=new TreeMap<>(), related=new TreeMap<>();
+    private List<String> local=List.of();
+    private final Map<RGB,Color> colors=new HashMap<>();
+    private Path root;
+    private Branch current;
+    private String dev;
+    private TransferSession session;
+    private Draft active;
+    private boolean loading,forceReload;
+
+    TransferWizard(Shell shell,IProject initial) {
+        super(shell);
+        this.initial=initial;
+        setBlockOnOpen(false);
+        setShellStyle((getShellStyle() & ~(SWT.APPLICATION_MODAL|SWT.PRIMARY_MODAL|SWT.SYSTEM_MODAL))|SWT.RESIZE|SWT.MAX|SWT.MIN);
+    }
+
+    @Override protected Point getInitialSize() {
+        var area=getParentShell().getMonitor().getClientArea();
+        return new Point(Math.min(1540,area.width-40),Math.min(940,area.height-50));
+    }
+    private static GridData fill() {return new GridData(SWT.FILL,SWT.FILL,true,true);}
+    private static GridData across() {return new GridData(SWT.FILL,SWT.CENTER,true,false);}
+    private static Composite area(Composite parent,int columns) {
+        Composite panel=new Composite(parent,SWT.NONE);
+        panel.setLayout(new GridLayout(columns,false));panel.setLayoutData(fill());return panel;
+    }
+    private static Label label(Composite parent,String text) {
+        Label l=new Label(parent,SWT.NONE);l.setText(text);l.setLayoutData(across());return l;
+    }
+    private static Combo combo(Composite parent) {
+        Combo box=new Combo(parent,SWT.READ_ONLY|SWT.DROP_DOWN);
+        box.setLayoutData(across());box.setVisibleItemCount(18);return box;
+    }
+    private static Button button(Composite parent,String text,Runnable run) {
+        Button b=new Button(parent,SWT.PUSH);b.setText(text);b.addListener(SWT.Selection,e->run.run());return b;
+    }
+    private static Text notes(Composite parent,int height) {
+        Text text=new Text(parent,SWT.READ_ONLY|SWT.BORDER|SWT.MULTI|SWT.V_SCROLL|SWT.WRAP);
+        GridData data=height==0?fill():across();if(height>0)data.heightHint=height;text.setLayoutData(data);return text;
+    }
+    @Override protected Control createDialogArea(Composite parent) {
+        Composite area=(Composite)super.createDialogArea(parent);
+        Composite margin=area(area,1);
+        route=label(margin,"");
+        route.setFont(JFaceResources.getFontRegistry().getBold(JFaceResources.DEFAULT_FONT));
+        body=new Composite(margin,SWT.NONE);
+        body.setLayoutData(fill());body.setLayout(stack);
+        for(int i=0;i<pages.length;i++) pages[i]=area(body,1);
+        sourcePage();planPage();reviewPage();applyPage();resultsPage();
+        stack.topControl=pages[0];
+        body.addDisposeListener(e->colors.values().forEach(Color::dispose));
+        return area;
+    }
+    @Override protected void createButtonsForButtonBar(Composite parent) {
+        createButton(parent,UNDO,"Откатить операцию…",false);
+        createButton(parent,BACK,"← Назад",false);
+        createButton(parent,NEXT,"Далее →",true);
+        createButton(parent,IDialogConstants.CANCEL_ID,"Отмена",false);
+        show(0);
+    }
+    @Override public void create() {
+        super.create();
+        getShell().setText("Перенос доработок в расширение");
+        getShell().getDisplay().asyncExec(()->{if(!body.isDisposed()) loadProjects();});
+    }
+    private void show(int page) {
+        closeCell();
+        step=page;stack.topControl=pages[page];body.layout(true,true);
+        setErrorMessage(null);setTitle("Шаг "+(page+1)+" из 5. "+TITLES[page]);
+        setMessage(switch(page) {
+            case 0 -> "Выберите локальную ветку задачи. Основой переноса служит текущая ветка проекта.";
+            case 1 -> "Отметьте объекты или отдельные методы. Выберите строку метода для изменения директивы.";
+            case 2 -> "Сверьте каждый файл. Код разрешено редактировать внутри парных маркеров задачи.";
+            case 3 -> "До нажатия кнопки применения рабочие файлы и ветки остаются без изменений.";
+            default -> "Для перехода к ошибке EDT дважды щёлкните строку с маркером. Откат доступен до закрытия окна.";
+        });
+        StringJoiner trail=new StringJoiner("     ›     ");
+        for(int i=0;i<5;i++) trail.add((i==page?"●  ":i<page?"✓  ":"")+(i+1)+". "+TITLES[i]);
+        route.setText(trail.toString());
+        navigation();
+    }
+    private void navigation() {
+        if (getButton(NEXT)==null) return;
+        var next=getButton(NEXT);
+        next.setText(step==4?"Готово":step==3?session.reopen()?"Открыть и пересчитать":"Применить":step==0?"Построить план →":"Далее →");
+        next.setEnabled(switch(step) {
+            case 0 -> root!=null && dev!=null && branches.getSelectionIndex()>=0 && extensions.getSelectionIndex()>=0;
+            case 1 -> session!=null && session.plan.items.stream().anyMatch(i->i.checked);
+            case 2 -> session.drafts.stream().allMatch(d->d.reviewed && d.problem.isBlank());
+            case 3 -> session.extensionBranch!=null;
+            default -> true;
+        });
+        getButton(BACK).setEnabled(step>0 && step<4);
+        getButton(UNDO).setVisible(step==4 && session!=null && session.canUndo());
+        getButton(IDialogConstants.CANCEL_ID).setVisible(step<4);
+        for(int id:new int[]{NEXT,UNDO,BACK}) setButtonLayoutData(getButton(id));
+        next.getParent().layout(true,true);
+        next.getParent().getParent().layout(true);
+        getShell().setDefaultButton(step==3?null:next);
+    }
+
+    @FunctionalInterface interface Operation {void run(IProgressMonitor monitor) throws Exception;}
+    private boolean work(boolean cancellable,Operation operation) {
+        setErrorMessage(null);
+        try {
+            new ProgressMonitorDialog(getShell()).run(true,cancellable,monitor->{
+                try {operation.run(monitor);}
+                catch(InterruptedException ex) {throw ex;}
+                catch(Exception|LinkageError ex) {throw new InvocationTargetException(ex);}
+                finally {monitor.done();}
+            });
+            return true;
+        } catch(InterruptedException ex) {setErrorMessage("Операция отменена.");}
+        catch(InvocationTargetException ex) {setErrorMessage(describeFailure(ex.getCause()));}
+        return false;
+    }
+
+    private void sourcePage() {
+        Composite page=pages[0];
+        var form=area(page,2);
+        form.setLayoutData(across());
+        ((GridLayout)form.getLayout()).verticalSpacing=14;
+        new Label(form,SWT.NONE).setText("Основной проект");projects=combo(form);
+        new Label(form,SWT.NONE).setText("Фильтр веток");
+        search=new Text(form,SWT.SEARCH|SWT.ICON_CANCEL|SWT.BORDER);search.setMessage("Номер задачи или часть имени");search.setLayoutData(across());
+        new Label(form,SWT.NONE).setText("Локальная ветка задачи");branches=combo(form);
+        new Label(form,SWT.NONE).setText("Целевое расширение");extensions=combo(form);
+        sourceInfo=label(page,"");
+        button(page,"Обновить список проектов и веток",this::loadProjects);
+        projects.addListener(SWT.Selection,e->loadBranches());
+        search.addModifyListener(e->filter());
+        branches.addListener(SWT.Selection,e->sourceChanged());
+        extensions.addListener(SWT.Selection,e->sourceChanged());
+    }
+
+    private void loadProjects() {
+        forceReload=true;
+        String previous=projects.getText();
+        main.clear();projects.removeAll();
+        for(var p:ResourcesPlugin.getWorkspace().getRoot().getProjects()) {
+            try {
+                if (p.isAccessible() && p.getLocation()!=null && !p.hasNature("com._1c.g5.v8.dt.core.V8ExtensionNature")
+                        && p.getFile("src/Configuration/Configuration.mdo").exists()) main.put(p.getName(),p);
+            } catch(Exception ignored) { }
+        }
+        projects.setItems(main.keySet().toArray(String[]::new));
+        if(main.containsKey(previous)) projects.setText(previous);
+        else if(initial!=null && main.containsKey(initial.getName())) projects.setText(initial.getName());
+        else if(!main.isEmpty()) projects.select(0);
+        loadBranches();
+    }
+    private void loadBranches() {
+        root=null;current=null;dev=null;related.clear();extensions.removeAll();local=List.of();branches.removeAll();search.setText("");
+        IProject base=main.get(projects.getText());
+        if (base==null) {setErrorMessage("Нет открытых проектов основной конфигурации.");navigation();return;}
+        if(!work(true,m->{
+            m.beginTask("Поиск расширений и локальных веток",IProgressMonitor.UNKNOWN);
+            root=findGitRoot(base.getLocation().toFile().toPath());
+            current=currentBranch(root);
+            local=listBranches(root).stream().filter(n->!isDevelopmentBranch(n) && !n.equals(current.ref())).toList();
+            dev=chooseDiffBase(root);
+            for (var p:ResourcesPlugin.getWorkspace().getRoot().getProjects())
+                if (p.isAccessible() && p.hasNature("com._1c.g5.v8.dt.core.V8ExtensionNature")
+                        && base.getName().equals(readBaseProject(p))) related.put(p.getName(),p);
+        })) {navigation();return;}
+        extensions.setItems(related.keySet().toArray(String[]::new));
+        if (related.size()==1) extensions.select(0);
+        filter();
+        String suggested=suggestedTaskSource(current.ref(),local);
+        if(suggested!=null)branches.setText(suggested);
+        sourceChanged();
+        if (related.isEmpty()) setErrorMessage("Откройте связанный проект расширения в EDT.");
+    }
+    private void filter() {
+        String query=search.getText().strip().toLowerCase(Locale.ROOT);
+        String old=branches.getText();
+        branches.setItems(local.stream().filter(n->n.toLowerCase(Locale.ROOT).contains(query)).toArray(String[]::new));
+        if(branches.indexOf(old)>=0) branches.setText(old);
+        sourceChanged();
+    }
+    private void sourceChanged() {
+        sourceInfo.setText(current==null || dev==null?"":"Основа переноса: "+current.label()
+                +"\nБаза сравнения: "+dev.replace("refs/heads/","")+" · общий предок с веткой задачи"
+                +"\nВетка результата: "+Objects.toString(extensionBranchName(current.ref(),branches.getText()),"не определена"));
+        pages[0].layout(true,true);navigation();
+    }
+
+    private void analyze() {
+        var in=new TransferSession.Input(main.get(projects.getText()),related.get(extensions.getText()),root,current,branches.getText(),dev);
+        if(!forceReload && session!=null && session.baseProject.equals(in.project()) && session.extensionProject.equals(in.extension())
+                && session.source.equals(in.source()) && session.target.equals(current) && !session.switched) {
+            show(1);return;
+        }
+        if(session!=null && !session.switched && session.cache.values().stream().anyMatch(d->d.history!=null && !d.history.preview().equals(d.result))
+                && !MessageDialog.openQuestion(getShell(),"Другой источник","Перестроить план? Ручные правки черновиков текущего плана будут потеряны.")) return;
+        if(!work(true,m->session=TransferSession.analyze(in,m)))return;
+        forceReload=false;active=null;buildTree();show(1);
+    }
+
+    private void planPage() {
+        var page=pages[1];
+        planInfo=label(page,"");
+        var split=new SashForm(page,SWT.HORIZONTAL);split.setLayoutData(fill());
+        var left=area(split,1);
+        tree=new Tree(left,SWT.CHECK|SWT.FULL_SELECTION|SWT.BORDER|SWT.V_SCROLL|SWT.H_SCROLL);
+        tree.setLayoutData(fill());tree.setHeaderVisible(true);tree.setLinesVisible(true);
+        var name=new TreeColumn(tree,SWT.LEFT);name.setText("Объект / метод");name.setWidth(385);
+        var mode=new TreeColumn(tree,SWT.LEFT);mode.setText("Способ переноса");mode.setWidth(205);
+        tree.addListener(SWT.Resize,e->name.setWidth(Math.max(290,tree.getClientArea().width-mode.getWidth()-4)));
+        var actions=area(left,3);actions.setLayoutData(across());
+        button(actions,"Выбрать доступные",()->checkAll(true));
+        button(actions,"Снять все",()->checkAll(false));
+        way=combo(actions);
+        var right=new SashForm(split,SWT.VERTICAL);
+        info=notes(right,0);planDiff=code(right,true);right.setWeights(35,65);split.setWeights(47,53);
+        tree.addListener(SWT.Selection,e->{
+            if (!(e.item instanceof TreeItem row)) return;
+            if(e.detail==SWT.CHECK) {
+                checkTree(row,row.getChecked());
+                updateChecks();
+            }
+            showRow(row);
+        });
+        cell=new TreeEditor(tree);
+        cell.horizontalAlignment=SWT.LEFT;cell.grabHorizontal=true;
+        tree.addDisposeListener(e->cell.dispose());
+        tree.addListener(SWT.MouseDown,e->{
+            var point=new Point(e.x,e.y);
+            var row=tree.getItem(point);
+            if(row==null || !row.getBounds(1).contains(point) || !(row.getData() instanceof Item item)
+                    || item.options.size()<2) return;
+            tree.getDisplay().asyncExec(()->{
+                if(row.isDisposed() || step!=1)return;
+                closeCell();tree.setSelection(row);showRow(row);
+                Combo choices=new Combo(tree,SWT.READ_ONLY);
+                choices.setItems(way.getItems());choices.select(way.getSelectionIndex());
+                cell.setEditor(choices,row,1);
+                choices.addListener(SWT.Selection,event->{
+                    way.select(choices.getSelectionIndex());way.notifyListeners(SWT.Selection,new Event());
+                    closeCell();
+                });
+                choices.addListener(SWT.FocusOut,event->{
+                    if(!choices.isDisposed() && cell.getEditor()==choices) closeCell();
+                });
+                choices.setFocus();choices.setListVisible(true);
+            });
+        });
+        way.addListener(SWT.Selection,e->{
+            if(tree.getSelectionCount()==0)return;
+            var row=tree.getSelection()[0];
+            if(row.getData() instanceof Item item && way.getSelectionIndex()>=0) {
+                item.choice=item.options.get(way.getSelectionIndex());
+                row.setText(1,displayChoice(item));
+                showRow(row);
+            }
+        });
+    }
+
+    private void closeCell() {
+        if(cell==null)return;
+        var editor=cell.getEditor();
+        if(editor!=null && !editor.isDisposed()) {
+            cell.setEditor(null);
+            editor.dispose();
+        }
+    }
+
+    private static String displayChoice(Item item) {
+        return item.method==null || item.choice.equals("Новый метод") || item.options.isEmpty()?item.choice:"&"+item.choice;
+    }
+    private TreeItem row(TreeItem parent,String text) {
+        var r=parent==null?new TreeItem(tree,SWT.NONE):new TreeItem(parent,SWT.NONE);
+        r.setText(text);return r;
+    }
+    private void buildTree() {
+        closeCell();
+        tree.setRedraw(false);
+        try {
+            tree.removeAll();way.removeAll();way.setEnabled(false);info.setText("");planDiff.setText("");
+            Map<String,TreeItem> groups=new LinkedHashMap<>();
+            var manual=new ArrayList<Item>();
+            TreeItem first=null;
+            for(var item:session.plan.items) {
+                if(item.options.isEmpty()) {manual.add(item);continue;}
+                var labels=TransferPlan.parents(item.file.path());
+                if(item.method!=null && !item.file.path().contains("/Forms/") && !item.file.path().contains("/CommonModules/"))
+                    labels.add(TransferPlan.module(item.file.path()));
+                TreeItem parent=null;
+                String key="";
+                for (String part:labels) {
+                    key+="/"+part;
+                    if(!groups.containsKey(key))groups.put(key,row(parent,part));
+                    parent=groups.get(key);
+                }
+                var leaf=row(parent,item.label());leaf.setData(item);
+                leaf.setText(1,displayChoice(item));
+                if(first==null) first=leaf;
+            }
+            for(var group:groups.values())group.setExpanded(true);
+            if(!session.plan.links.isEmpty()) {
+                var links=row(null,"Связанные объекты · "+session.plan.links.size());
+                for(var c:session.plan.links) {
+                    var r=row(links,String.join(" / ",TransferPlan.parents(c.path())));
+                    r.setData(c);r.setText(1,isAdoptableMissing(c)?"Заимствовать":"Проверить");
+                }
+            }
+            if(!manual.isEmpty()) {
+                var section=row(null,"⚠  Требуют ручного решения · "+manual.size());
+                for(var item:manual) {
+                    var r=row(section,item.name());r.setData(item);r.setText(1,"Вручную");
+                    if(first==null)first=r;
+                }
+                section.setExpanded(groups.isEmpty());
+            }
+            if(first!=null){tree.setSelection(first);showRow(first);}
+            updateChecks();
+        } finally {tree.setRedraw(true);}
+    }
+
+    private void checkTree(TreeItem row,boolean enabled) {
+        if(row.getData() instanceof Item i && !i.options.isEmpty())i.checked=enabled;
+        for(var child:row.getItems())checkTree(child,enabled);
+    }
+    private void checkAll(boolean enabled) {
+        for(var root:tree.getItems())checkTree(root,enabled);
+        updateChecks();
+    }
+    private int[] refresh(TreeItem row) {
+        int selected=0,total=0;
+        if(row.getData() instanceof Item i && !i.options.isEmpty()){total=1;selected=i.checked?1:0;}
+        for(var child:row.getItems()){var counts=refresh(child);selected+=counts[0];total+=counts[1];}
+        row.setChecked(selected>0);row.setGrayed(selected>0 && selected<total);
+        return new int[]{selected,total};
+    }
+    private void updateChecks() {
+        int count=0,total=0;
+        for(var row:tree.getItems()){int[] n=refresh(row);count+=n[0];total+=n[1];}
+        planInfo.setText("Выбрано "+count+" из "+total+"  ·  Вручную "+(session.plan.items.size()-total)
+                +"  ·  Сравнение "+session.diffBase+" → "+session.source+"  ·  "+session.action());
+        setErrorMessage(null);navigation();
+    }
+    private void showRow(TreeItem row) {
+        way.removeAll();way.setEnabled(false);
+        if(row.getData() instanceof Item i) {
+            if(i.method!=null && !i.options.isEmpty()) {
+                way.setItems(i.options.stream().map(n->n.equals("Новый метод")?n:"&"+n).toArray(String[]::new));
+                way.select(i.options.indexOf(i.choice));way.setEnabled(i.options.size()>1);
+            }
+            info.setText(i.file.path()+"\n\n"+i.note);
+            planDiff.setText(TransferPlan.diff(i.file.diff()));
+            if(i.method!=null) scroll(planDiff,i.label());
+        } else if(row.getData() instanceof Change c) {
+            info.setText(c.dependencies()+"\n"+c.modelState());planDiff.setText("");
+        } else {
+            info.setText(row.getText()+"\nФлажок группы управляет выбором доступных дочерних элементов.");
+            planDiff.setText("");
+        }
+    }
+
+    private Color color(int r,int g,int b) {
+        return colors.computeIfAbsent(new RGB(r,g,b),rgb->new Color(body.getDisplay(),rgb));
+    }
+    private static final Pattern TOKENS=Pattern.compile("(?iu)//.*|\"(?:\"\"|[^\"])*+\"|[&#][\\p{L}\\p{N}_]+|\\b(?:Процедура|Функция|КонецПроцедуры|КонецФункции|Если|Тогда|ИначеЕсли|Иначе|КонецЕсли|Для|Каждого|Из|По|Пока|Цикл|КонецЦикла|Новый|Возврат|Истина|Ложь|Неопределено|Экспорт|Попытка|Исключение|КонецПопытки|Прервать|Продолжить|Не|И|Или)\\b");
+    private StyledText code(Composite parent,boolean patch) {
+        StyledText view=new StyledText(parent,SWT.BORDER|SWT.MULTI|SWT.V_SCROLL|SWT.H_SCROLL);
+        view.setLayoutData(fill());view.setEditable(false);
+        view.setFont(JFaceResources.getTextFont());view.setTabs(4);view.setMargins(7,6,6,6);
+        view.setBackground(color(30,30,30));view.setForeground(color(222,222,222));
+        view.setSelectionBackground(color(38,79,120));view.setSelectionForeground(color(255,255,255));
+        if(patch) view.addLineBackgroundListener(e->{
+            if(e.lineText.length()>12) switch(e.lineText.charAt(12)) {
+                case '+' -> e.lineBackground=color(31,67,46);
+                case '-' -> e.lineBackground=color(84,39,43);
+            }
+        });
+        view.addLineStyleListener(e->{
+            var styles=new ArrayList<StyleRange>();
+            int start=patch && e.lineText.length()>=13?13:0;
+            if(start>0) styles.add(new StyleRange(e.lineOffset,start,color(160,170,182),null));
+            var tokens=TOKENS.matcher(e.lineText).region(start,e.lineText.length());
+            while(tokens.find()) {
+                Color c=switch(tokens.group().charAt(0)) {
+                    case '/' -> color(117,178,104);
+                    case '"' -> color(223,155,128);
+                    case '&','#' -> color(218,150,221);
+                    default -> color(97,177,242);
+                };
+                styles.add(new StyleRange(e.lineOffset+tokens.start(),tokens.end()-tokens.start(),c,null));
+            }
+            e.styles=styles.toArray(StyleRange[]::new);
+        });
+        return view;
+    }
+    private static void scroll(StyledText text,String term) {
+        int at=text.getText().toLowerCase(Locale.ROOT).indexOf(term.toLowerCase(Locale.ROOT));
+        text.setTopIndex(at<0?0:Math.max(0,text.getLineAtOffset(at)-4));
+    }
+    private void reviewPage() {
+        var page=pages[2];
+        var bar=area(page,4);bar.setLayoutData(across());
+        button(bar,"← Файл",()->selectDraft(draftList.getSelectionIndex()-1));
+        draftList=combo(bar);
+        button(bar,"Файл →",()->selectDraft(draftList.getSelectionIndex()+1));
+        showCurrent=new Button(bar,SWT.CHECK);showCurrent.setText("Слева текущий модуль расширения");
+        reviewInfo=label(page,"");
+        var split=new SashForm(page,SWT.HORIZONTAL);split.setLayoutData(fill());
+        var a=area(split,1);var left=label(a,"Основная конфигурация релиза");release=code(a,false);
+        var b=area(split,1);label(b,"Изменения задачи");diff=code(b,true);
+        var c=area(split,1);label(c,"Результат в расширении");result=code(c,false);
+        split.setWeights(31,34,35);
+        var actions=area(page,3);actions.setLayoutData(across());
+        confirm=button(actions,"Согласовать и продолжить →",this::approve);
+        button(actions,"Восстановить черновик",()->{
+            if(active!=null && active.history!=null && MessageDialog.openQuestion(getShell(),"Черновик","Сбросить правки текущего черновика?"))
+                result.setText(active.history.preview());
+        });
+        button(actions,"Исключить файл",()->{
+            if(active==null)return;
+            for(var item:active.selection)item.checked=false;
+            updateChecks();show(1);
+        });
+        showCurrent.addListener(SWT.Selection,e->{
+            left.setText(showCurrent.getSelection()?"Сейчас в расширении":"Основная конфигурация релиза");
+            left.getParent().layout(true);
+            if(active!=null)leftText();
+        });
+        draftList.addListener(SWT.Selection,e->selectDraft(draftList.getSelectionIndex()));
+        result.addModifyListener(e->{
+            if(loading || active==null || active.history==null)return;
+            active.result=result.getText();active.reviewed=false;
+            reviewLabels();navigation();
+        });
+    }
+    private void leftText() {
+        release.setText(showCurrent.getSelection()?active.original:active.release);
+        scroll(release,active.selection.get(0).label());
+    }
+    private void reviewLabels() {
+        int index=active==null?-1:session.drafts.indexOf(active);
+        draftList.setItems(session.drafts.stream().map(d->(d.reviewed?"✓ ":!d.problem.isBlank()?"⚠ ":"○ ")+d.title()).toArray(String[]::new));
+        draftList.select(index);
+        if(active!=null) {
+            reviewInfo.setText(!active.problem.isBlank()?"⚠ "+active.problem:
+                    !active.conflict.isBlank()?"⚠ "+active.conflict:active.history==null?"Согласуйте изменения метаданных. XML будет проверен перед записью."
+                    :"Согласовано "+session.drafts.stream().filter(d->d.reviewed).count()+" из "+session.drafts.size()
+                    +"  ·  "+String.join(", ",active.selection.stream().map(Item::label).toList()));
+            confirm.setEnabled(active.problem.isBlank());
+        }
+        pages[2].layout(true,true);
+    }
+    private void selectDraft(int index) {
+        if(index<0 || index>=session.drafts.size())return;
+        setErrorMessage(null);loading=true;
+        try {
+            active=session.drafts.get(index);reviewLabels();
+            leftText();diff.setText(TransferPlan.diff(active.change.diff()));
+            result.setEditable(active.history!=null && active.problem.isBlank());
+            result.setText(active.problem.isBlank()?active.result:active.problem
+                    +"\n\nВернитесь в план для выбора другого способа или исключите этот файл.");
+            scroll(diff,active.selection.get(0).label());scroll(result,session.taskMarker()==null?"":session.taskMarker());
+        } finally {loading=false;}
+    }
+    private void approve() {
+        Draft draft=active;
+        if(!work(true,m->{m.beginTask("Проверка черновика",IProgressMonitor.UNKNOWN);session.validate(draft);}))return;
+        if(!draft.conflict.isBlank() && !MessageDialog.openQuestion(getShell(),"Разрешение конфликта",
+                "Записать в план отредактированный результат вместо пересекающихся правок внутри маркеров задачи?"))return;
+        draft.reviewed=true;reviewLabels();navigation();
+        for(int i=1;i<=session.drafts.size();i++) {
+            int next=(session.drafts.indexOf(draft)+i)%session.drafts.size();
+            if(!session.drafts.get(next).reviewed){selectDraft(next);return;}
+        }
+        application();
+    }
+
+    private void applyPage() {
+        var page=pages[3];
+        label(page,"Согласованный план");
+        confirmation=notes(page,0);
+        label(page,"При ошибке мастер остановит перенос. На шаге результата можно откатить записи всей операции.");
+    }
+    private void application() {
+        var text=new StringBuilder(session.action()).append("\nРасширение: ").append(session.extensionProject.getName());
+        if(session.reopen()) text.append("\n\nВетка уже содержит другие коммиты. Сначала мастер откроет её и пересчитает план. Согласуйте результат повторно.");
+        text.append("\n\nЗаимствовать объектов: ").append(session.missing.size());
+        for(var c:session.missing) text.append("\n    • ").append(String.join(" / ",TransferPlan.parents(c.path())));
+        text.append("\n\nЗаписать файлов: ").append(session.drafts.size());
+        for(var draft:session.drafts) {
+            text.append("\n\n").append(draft.title());
+            for(var item:draft.selection) text.append("\n    ✓ ").append(item.label()).append("   ").append(displayChoice(item));
+            if(draft.change.properties()!=null) text.append('\n').append(draft.result);
+            if(!draft.change.dependencies().isBlank()) text.append('\n').append(draft.change.dependencies());
+        }
+        text.append("\n\nВыполнить сборку и проверку EDT.");
+        text.append("\nОстанется без переноса: ").append(session.plan.items.stream().filter(i->!i.checked).count());
+        if(session.changes.stream().anyMatch(c->RightsReview.role(c.path()))) text.append("\nПрава ролей требуют отдельной проверки.");
+        confirmation.setText(text.toString());
+        show(3);
+    }
+    private void resultsPage() {
+        var page=pages[4];summary=label(page,"");
+        outcomes=new Table(page,SWT.BORDER|SWT.FULL_SELECTION|SWT.V_SCROLL|SWT.H_SCROLL);
+        outcomes.setLayoutData(fill());outcomes.setHeaderVisible(true);outcomes.setLinesVisible(true);
+        int[] widths={150,485,710};int i=0;
+        for(String text:List.of("Статус","Объект / метод","Подробности")) {
+            var col=new TableColumn(outcomes,SWT.LEFT);col.setText(text);col.setWidth(widths[i++]);
+        }
+        resultInfo=notes(page,105);
+        outcomes.addListener(SWT.Selection,e->{
+            if(e.item instanceof TableItem row) {
+                var event=(TransferSession.Event)row.getData();
+                resultInfo.setText(event.name()+"\n"+event.message());
+            }
+        });
+        outcomes.addListener(SWT.DefaultSelection,e->{
+            if(!(e.item instanceof TableItem row))return;
+            var event=(TransferSession.Event)row.getData();
+            if(event.marker()==null)return;
+            try {
+                var pageEditor=PlatformUI.getWorkbench().getActiveWorkbenchWindow().getActivePage();
+                if(event.marker() instanceof IMarker marker) {
+                    if(!marker.exists())throw new IOException("Маркер уже удалён. Обновите список ошибок EDT.");
+                    IDE.openEditor(pageEditor,marker);
+                } else if (event.marker() instanceof ModelIssues.Problem problem) problem.open();
+                getShell().setMinimized(true);
+            } catch(Exception ex){setErrorMessage(describeFailure(ex));}
+        });
+    }
+    private void report() {
+        outcomes.removeAll();resultInfo.setText("");
+        var counts=new LinkedHashMap<String,Integer>();
+        for(var event:session.events) {
+            counts.merge(event.status(),1,Integer::sum);
+            var row=new TableItem(outcomes,SWT.NONE);
+            row.setData(event);
+            row.setText(new String[]{event.status(),event.name(),event.message().replace('\n',' ')});
+            if(event.status().equals("Конфликт")||event.status().equals("Ошибка EDT"))
+                row.setForeground(color(204,70,56));
+        }
+        summary.setText(counts.entrySet().stream().map(e->e.getKey()+" · "+e.getValue()).collect(java.util.stream.Collectors.joining("     ")));
+        if(outcomes.getItemCount()>0) {
+            var last=session.events.get(session.events.size()-1);
+            resultInfo.setText(last.name()+"\n"+last.message());
+        }
+        show(4);
+    }
+    private void apply() {
+        if(session.reopen()) {
+            if(!MessageDialog.openQuestion(getShell(),"Открыть ветку","Ветка содержит другие коммиты. Открыть её и перестроить черновики? Текущие правки черновиков не будут записаны."))return;
+            if(!work(false,m->session.openBranch(m))) {
+                if(session.switched) {
+                    session.events.add(new TransferSession.Event("Конфликт","Ветка открыта",getErrorMessage(),null));
+                    report();
+                }
+                return;
+            }
+            current=new Branch(session.extensionBranch,session.extensionBranch);
+            sourceChanged();show(0);analyze();return;
+        }
+        if(!MessageDialog.openQuestion(getShell(),"Применить план",
+                session.action()+"\nЗаимствовать объектов: "+session.missing.size()+". Записать файлов: "+session.drafts.size()+". Продолжить?"))return;
+        if(!work(false,session::apply))session.events.add(new TransferSession.Event("Конфликт","Операция не завершена",getErrorMessage(),null));
+        report();
+    }
+    @Override protected void buttonPressed(int id) {
+        if(id==BACK && step>0 && step<4) {show(step-1);return;}
+        if(id==UNDO) {
+            if(MessageDialog.openQuestion(getShell(),"Откат операции",
+                    "Восстановить файлы расширения и историю переноса до начала операции? При смене ветки мастер вернётся на исходную. Созданная ветка сохранится.")
+                    && work(false,session::rollback)) report();
+            return;
+        }
+        if(id!=NEXT){super.buttonPressed(id);return;}
+        switch(step) {
+            case 0 -> analyze();
+            case 1 -> {
+                if(!work(true,session::prepare))return;
+                show(2);selectDraft(0);
+            }
+            case 2 -> application();
+            case 3 -> apply();
+            case 4 -> okPressed();
+        }
+    }
+}

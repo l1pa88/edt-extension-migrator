@@ -11,7 +11,7 @@ public class TaskUpdateTest {
         var methods=BslMethodAnalyzer.compareLexically(base,next);
         var guards=new HashMap<Integer,List<String>>();
         for(var m:methods) guards.put(m.newLine(),List.of());
-        return AnalyzeBranchChangesHandler.MigrationPreviewDialog.renderParts(methods,guards,"Казна_",TASK,Map.of("Тест",choice));
+        return AnalyzeBranchChangesHandler.MigrationEngine.renderParts(methods,guards,"Казна_",TASK,Map.of("Тест",choice));
     }
     public static void main(String[] args) throws Exception {
         Path dir=Files.createTempDirectory("edt-transfer-test");
@@ -36,6 +36,9 @@ public class TaskUpdateTest {
             check(update.preview().startsWith("// Ручная правка") && update.preview().contains("Б = 5;"));
             check(!update.preview().contains("Б = 4;"));
             reject(()->TaskUpdate.prepare(key,manual.replace("Б = 4;","Б = 6;"),TASK,b));
+            var resolved=TaskUpdate.prepare(key,first.preview().replace("Б = 4;","Б = 6;"),TASK,b,null,true);
+            check(resolved.preview().contains("Б = 5;"));
+            reject(()->TaskUpdate.prepare(key,manual.replace("Б = 4;","Б = 6;"),TASK,b,null,true));
             update.remember();
             update.undo();
             check(TaskUpdate.prepare(key,manual,TASK,b).preview().equals(update.preview()));

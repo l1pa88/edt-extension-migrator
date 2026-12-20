@@ -1,0 +1,82 @@
+package ru.cicd.edt.extensionmigrator;
+
+import java.lang.reflect.*;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.nio.file.Files;
+import org.eclipse.core.resources.*;
+import org.eclipse.swt.widgets.*;
+import org.eclipse.swt.custom.StyledText;
+import org.eclipse.jgit.api.Git;
+import static ru.cicd.edt.extensionmigrator.AnalyzeBranchChangesHandler.*;
+import static ru.cicd.edt.extensionmigrator.TransferTest.check;
+
+/** Run on an interactive Windows workstation using the target JFace/SWT bundles. No running workbench needed. */
+public class WizardSmokeTest {
+    private static Object field(Object o,String name,Object... set) throws Exception {
+        Field f=o.getClass().getDeclaredField(name);f.setAccessible(true);
+        if (set.length>0) f.set(o,set[0]);
+        return f.get(o);
+    }
+    private static void invoke(Object o,String name,int... args) throws Exception {
+        Method method=o.getClass().getDeclaredMethod(name,args.length==0?new Class<?>[0]:new Class<?>[]{int.class});
+        method.setAccessible(true);
+        if(args.length==0)method.invoke(o);else method.invoke(o,args[0]);
+    }
+    private static IProject project() {
+        var file=(IFile)Proxy.newProxyInstance(IFile.class.getClassLoader(),new Class<?>[]{IFile.class},
+                (obj,m,args)->new java.io.ByteArrayInputStream("<Configuration><namePrefix>Расш_</namePrefix></Configuration>".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        return (IProject)Proxy.newProxyInstance(IProject.class.getClassLoader(),new Class<?>[]{IProject.class},
+                (obj,m,args)->m.getName().equals("getFile")?file:"Проект");
+    }
+
+    public static void main(String[] args) throws Exception {
+        Display display=new Display();
+        Shell parent=new Shell(display);
+        var root=Files.createTempDirectory("wizard-test");
+        try (Git git=Git.init().setDirectory(root.toFile()).call()) {
+            var wizard=new TransferWizard(parent,null);
+            wizard.create();
+            var project=project();
+            var input=new TransferSession.Input(project,project,root,new Branch("release/1.0.6.345","release/1.0.6.345"),
+                    "feature/AFLT-2_Тест","dev");
+            var methods=BslMethodAnalyzer.compareLexically("","Процедура Первая()\n А = 1;\nКонецПроцедуры\n\nПроцедура Вторая()\n Б = 2;\nКонецПроцедуры");
+            var c=new Change("M","project/src/Documents/Документ/ObjectModule.bsl","Модуль",
+                    "найден в расширении: Документ; аннотации перехвата разрешены","@@ -1,1 +1,1 @@\n-до\n+после",
+                    UUID.randomUUID(),new Object(),"",methods,
+                    Map.of(methods.get(0).newLine(),List.of(),methods.get(1).newLine(),List.of()),null,"");
+            var session=new TransferSession(input,"head","tip","project","dev",List.of(c));
+            field(wizard,"session",session);
+            invoke(wizard,"buildTree");invoke(wizard,"show",1);
+            Tree tree=(Tree)field(wizard,"tree");
+            var group=tree.getItem(0).getItem(0).getItem(0);
+            check(group.getItemCount()==2);
+            var first=group.getItem(0);
+            first.setChecked(false);
+            Event e=new Event();e.item=first;e.detail=org.eclipse.swt.SWT.CHECK;
+            tree.notifyListeners(org.eclipse.swt.SWT.Selection,e);
+            check(group.getGrayed() && session.plan.selected(c.path()).size()==1);
+            var draft=new TransferSession.Draft(c,session.plan.selected(c.path()));
+            draft.result="Процедура Вторая()\nКонецПроцедуры";
+            draft.history=new TaskUpdate.Draft(draft.result,"",null,null,null);
+            session.drafts=List.of(draft);
+            invoke(wizard,"show",2);invoke(wizard,"selectDraft",0);
+            var editor=(StyledText)field(wizard,"result");
+            editor.setText("Ручная правка");
+            invoke(wizard,"show",1);invoke(wizard,"show",2);
+            check(draft.result.equals("Ручная правка") && editor.getText().equals(draft.result));
+            draft.reviewed=true;invoke(wizard,"application");
+            session.events.add(new TransferSession.Event("Пропущено","Первая","Не выбрано",null));
+            invoke(wizard,"report");
+            check(((Table)field(wizard,"outcomes")).getItemCount()==1);
+            wizard.close();
+            System.out.println("WizardSmokeTest OK");
+        } finally {
+            parent.dispose();display.dispose();
+            try(var files=Files.walk(root)) {
+                for(var path:files.sorted(java.util.Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
+            }
+        }
+    }
+}

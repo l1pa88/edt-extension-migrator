@@ -31,6 +31,11 @@ public class LocalGitTest {
             LocalGit.checkout(root,branch+"-2",true,tip);
             LocalGit.checkout(root,branch,false,tip);
             check(LocalGit.branches(root).size()==3);
+            try { LocalGit.returnTo(root,"dev",tip,branch,tip); throw new AssertionError(); }
+            catch(java.io.IOException expected) { }
+            LocalGit.returnTo(root,"dev",base,branch,tip);
+            check(LocalGit.current(root).equals("dev") && LocalGit.commit(root,branch).equals(tip));
+            LocalGit.checkout(root,branch,false,base);
             check(LocalGit.merge("1\nБ\nВ\nГ\n","А\nБ\nВ\nГ\n","А\nБ\nВ\nД\n",null).equals("1\nБ\nВ\nД\n"));
             check(LocalGit.merge("1\n","2\n","3\n",null)==null);
         } finally {

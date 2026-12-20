@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<feature id="ru.cicd.edt.extensionmigrator.feature" label="Перенос доработок в расширение 1С:EDT" version="0.9.0" provider-name="l1pa88">
+<feature id="ru.cicd.edt.extensionmigrator.feature" label="Перенос доработок в расширение 1С:EDT" version="0.10.0" provider-name="l1pa88">
   <description>Перенос изменений из локальной ветки основной конфигурации в расширение с проверкой модели EDT.</description>
-  <plugin id="ru.cicd.edt.extensionmigrator" download-size="0" install-size="0" version="0.9.0" unpack="false"/>
+  <plugin id="ru.cicd.edt.extensionmigrator" download-size="0" install-size="0" version="0.10.0" unpack="false"/>
 </feature>

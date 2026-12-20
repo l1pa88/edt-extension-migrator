@@ -111,6 +111,17 @@ final class LocalGit {
         } catch (GitAPIException ex) { throw new IOException("Ошибка переключения ветки. "+ex.getMessage(),ex); }
     }
 
+    static void returnTo(Path root,String branch,String expectedCommit,String currentName,String head) throws IOException {
+        try (Repository repo=open(root)) {
+            if (!current(root).equals(currentName) || !currentName.startsWith("ext")
+                    || !commit(root,"HEAD").equals(head) || repo.getRepositoryState()!=RepositoryState.SAFE
+                    || !dirty(root).isEmpty() || repo.exactRef(Constants.R_HEADS+branch)==null
+                    || !commit(root,branch).equals(expectedCommit))
+                throw new IOException("Ветки или рабочее дерево изменились. Возврат на исходную ветку отменён.");
+            Git.wrap(repo).checkout().setName(branch).call();
+        } catch(GitAPIException ex) {throw new IOException("Ошибка возврата на исходную ветку",ex);}
+    }
+
     record FileChange(String status, String path, String diff) {}
 
     static List<FileChange> changes(Path root, String base, String tip, String prefix, IProgressMonitor monitor)
