@@ -29,7 +29,20 @@ public class TaskUpdateTest {
             var b=render(BASE,BASE.replace("Б = 2","Б = 5"),"ИзменениеИКонтроль");
             var first=TaskUpdate.prepare(key,"",TASK,a);
             reject(()->TaskUpdate.prepare(key,first.preview(),TASK,a));
+            var otherDesk=TaskUpdate.prepare(key,first.preview(),TASK,b);
+            check(otherDesk.review()!=null && otherDesk.review().blocks().size()==1 && !Files.exists(key));
+            check(otherDesk.review().blocks().get(0).ancestor().contains("Б = 2;"));
+            check(otherDesk.review().resolve(List.of(" Б = 9;")).contains("Б = 9;"));
+            reject(()->TaskUpdate.prepare(key,first.preview().replace("А = 1;","А = 111;"),TASK,b));
+            reject(()->TaskUpdate.prepare(key,first.preview(),TASK,render(BASE,BASE.replace("А = 1","А = 7"),"ИзменениеИКонтроль")));
+            String joined=first.preview().replaceFirst("// AFLT-42","// AFLT-17\n РучнойКод();\n // AFLT-17\n // AFLT-42");
+            var remote=TaskUpdate.prepare(key,joined,TASK,b);
+            check(remote.preview().contains("РучнойКод();") && remote.preview().contains("Б = 5;"));
+            reject(()->ControlledMerge.protectColleagues(joined,joined.replace("РучнойКод();",""),TASK));
+            reject(()->ControlledMerge.protectColleagues(joined,joined.replace("AFLT-17","AFLT-19"),TASK));
             first.remember();
+            reject(()->TaskUpdate.prepare(key,first.preview(),TASK,render(BASE.replace("А = 1","А = 11"),
+                    BASE.replace("А = 1","А = 11").replace("Б = 2","Б = 6"),"ИзменениеИКонтроль")));
             reject(()->TaskUpdate.prepare(key,first.preview(),TASK,a));
             String manual="// Ручная правка\n"+first.preview();
             var update=TaskUpdate.prepare(key,manual,TASK,b);

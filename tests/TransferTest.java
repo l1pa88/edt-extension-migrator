@@ -44,6 +44,13 @@ public class TransferTest {
         ControlledMerge.protect(merged.preview(),edited,"AFLT-2");
         check(merged.apply(existing,edited).contains("AFLT-1"));
         reject(()->ControlledMerge.prepare(existing,existing,changes));
+        var together=ControlledMerge.prepare(existing,existing.replace("AFLT-1","AFLT-2").replace("В = 1;","В = 2;"),changes);
+        check(ControlledMerge.sharedInsertion(together.preview(),"AFLT-2"));
+        check(together.preview().indexOf("В = 1;")<together.preview().indexOf("В = 2;"));
+        check(together.preview().split("#Вставка",-1).length==2);
+        BslChecks.structure(together.preview(),"AFLT-2");
+        reject(()->ControlledMerge.prepare(existing.replace("В = 1;","Возврат;"),existing.replace("AFLT-1","AFLT-2"),changes));
+        reject(()->ControlledMerge.protect(together.preview(),together.preview().replace("В = 1;","В = 3;"),"AFLT-2"));
         reject(()->ControlledMerge.prepare("&НаКлиенте\n"+existing,draft,changes));
         reject(()->ControlledMerge.prepare(existing,"#Если Сервер Тогда\n"+draft,changes));
         reject(()->ControlledMerge.protect(merged.preview(),edited.replace("А = 1","А = 3"),"AFLT-2"));

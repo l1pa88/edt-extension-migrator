@@ -25,7 +25,7 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         TaskUpdate.Draft history;
         LocalGit.Conflicts overlap;
         List<String> answers=List.of();
-        boolean resolved,partial;
+        boolean resolved,partial,shared;
         boolean reviewed;
         Draft(Change change,List<Item> items) {
             this.change=change; selection=List.copyOf(items);key=TransferPlan.signature(items);
@@ -190,7 +190,14 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
             d.answers=Collections.nCopies(d.overlap.blocks().size(),null);
             d.conflict="Нажмите «Согласовать пересечения…», чтобы объединить задачу с текущим модулем.";
         }
+        if(d.history.review()!=null) {
+            d.partial=true;
+            d.overlap=d.history.review();
+            d.answers=Collections.nCopies(d.overlap.blocks().size(),null);
+            d.conflict="Нет локальной истории. Нажмите «Согласовать пересечения…» и сравните вставки задачи с текущим кодом.";
+        }
         d.result=d.history.preview();
+        d.shared=ControlledMerge.sharedInsertion(d.result,taskMarker());
     }
 
     void validate(Draft d) throws Exception {
@@ -198,7 +205,10 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         if(d.history==null) return;
         if(d.overlap!=null && !d.resolved)throw new IOException("Сначала согласуйте пересечения.");
         String text=d.result.replace("\r\n","\n").replace('\r','\n');
+        if(d.overlap!=null && text.equals(d.original.replace("\r\n","\n").replace('\r','\n')))
+            throw new IOException("Оставлен текущий код. Исключите файл из переноса или измените решение.");
         ControlledMerge.protect(d.history.preview(),text,taskMarker());
+        ControlledMerge.protectColleagues(d.original,text,taskMarker());
         if(d.partial) {
             var names=d.selection.stream().map(Item::label).toList();
             if(!ControlledMerge.outsideSelected(d.history.preview(),names).equals(ControlledMerge.outsideSelected(text,names)))
@@ -356,7 +366,7 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         } else writeModuleContents(dest,old,updated,charset,monitor);
         undo.record(dest,prior,TransferUndo.read(dest));
         if(!contents(dest).equals(updated)) throw new IOException("Текст после записи отличается от согласованного.");
-        if(draft.history!=null) {draft.history.remember(); undo.histories.add(draft.history);}
+        if(draft.history!=null && draft.history.review()==null) {draft.history.remember(); undo.histories.add(draft.history);}
     }
 
     void rollback(IProgressMonitor monitor) throws Exception {

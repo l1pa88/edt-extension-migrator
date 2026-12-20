@@ -12,7 +12,10 @@ import java.util.zip.*;
 final class TaskUpdate {
     record Part(BslMethodAnalyzer.MethodChange method,String code) {}
     record State(String original,String generated) {}
-    record Draft(String preview,String original,State state,Path history,State prior) {
+    record Draft(String preview,String original,State state,Path history,State prior,LocalGit.Conflicts review) {
+        Draft(String preview,String original,State state,Path history,State prior) {
+            this(preview,original,state,history,prior,null);
+        }
         void remember() throws IOException { save(history,state); }
         void undo() throws IOException {
             if (!state.equals(load(history))) throw new IOException("История переноса уже изменилась.");
@@ -76,9 +79,16 @@ final class TaskUpdate {
         String actual=lf(module);
         Pattern tag=Pattern.compile("(?im)^\\h*//\\h*"+Pattern.quote(marker)+"\\h*$");
         boolean repeat=tag.matcher(actual).find();
+        ControlledMerge.verifyRelease(actual,parts);
         State previous=load(history);
-        if (repeat && previous==null)
-            throw new IOException("В модуле уже есть "+marker+". Нет истории первого переноса в этой рабочей области. Сверьте изменения вручную.");
+        if (repeat && previous==null) {
+            var review=ControlledMerge.reviewWithoutHistory(actual,parts,marker);
+            String preview=review.resolve(review.blocks().stream().map(LocalGit.Overlap::task).toList());
+            ControlledMerge.protect(actual,preview,marker);
+            ControlledMerge.protectColleagues(actual,preview,marker);
+            BslChecks.structure(preview,marker);
+            return new Draft(preview,module,null,history,null,review);
+        }
         String baseline=repeat ? previous.original : actual;
         String result=baseline;
         for (Part part:parts) {
@@ -124,6 +134,7 @@ final class TaskUpdate {
             if(!ControlledMerge.outsideSelected(actual,names).equals(ControlledMerge.outsideSelected(result,names)))
                 throw new IOException("Изменился код вне выбранных перехватов. Требуется полная сверка.");
         }
+        ControlledMerge.protectColleagues(actual,result,marker);
         BslChecks.structure(result,marker);
         if (result.equals(actual)) throw new IOException("Все изменения задачи уже внесены.");
         return new Draft(result,module,next,history,previous);

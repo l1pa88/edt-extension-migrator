@@ -538,7 +538,7 @@ final class TransferWizard extends TitleAreaDialog {
         private final int index;
         private StyledText editor;
         private String value;
-        private boolean previous,extension;
+        private boolean previous,extension,withoutHistory;
         FragmentDialog(Shell parent,LocalGit.Conflicts model,int index,String value) {
             super(parent);this.model=model;this.index=index;this.value=value;
             setShellStyle(getShellStyle()|SWT.RESIZE|SWT.MAX);
@@ -555,9 +555,9 @@ final class TransferWizard extends TitleAreaDialog {
             var pane=new SashForm(container,SWT.VERTICAL);pane.setLayoutData(fill());
             var compare=new SashForm(pane,SWT.HORIZONTAL);
             var a=area(compare,1);label(a,(extension?"Расширение":"Релиз")+" · строка "+block.releaseLine());
-            var ancestor=area(compare,1);label(ancestor,extension?"Предыдущий перенос":"Общий предок · до изменений");
+            var ancestor=area(compare,1);label(ancestor,withoutHistory?"Код релиза до вставки":extension?"Предыдущий перенос":"Общий предок · до изменений");
             code(ancestor,false).setText(block.ancestor());
-            var b=area(compare,1);label(b,"Задача · строка "+block.taskLine());
+            var b=area(compare,1);label(b,withoutHistory?"Новая вставка задачи":"Задача · строка "+block.taskLine());
             var left=code(a,false);var right=code(b,false);
             String before=model.fixed().get(index),after=model.fixed().get(index+1);
             String context=before.lines().skip(Math.max(0,before.lines().count()-4)).collect(java.util.stream.Collectors.joining("\n"));
@@ -640,7 +640,7 @@ final class TransferWizard extends TitleAreaDialog {
         int index=0;
         while(index<choices.size()) {
             var dialog=new FragmentDialog(getShell(),model,index,choices.get(index));
-            dialog.extension=true;
+            dialog.extension=true;dialog.withoutHistory=d.history.review()!=null;
             if(dialog.open()!=IDialogConstants.OK_ID)return;
             choices.set(index,dialog.value);
             index+=dialog.previous?-1:1;
@@ -664,7 +664,7 @@ final class TransferWizard extends TitleAreaDialog {
         draftList.select(index);
         if(active!=null) {
             reviewInfo.setText(!active.problem.isBlank()?"⚠ "+active.problem:
-                    !active.conflict.isBlank()?"⚠ "+active.conflict:active.history==null?"Согласуйте изменения метаданных. XML будет проверен перед записью."
+                    !active.conflict.isBlank()?"⚠ "+active.conflict:active.shared?"Общая вставка нескольких задач. Проверьте порядок выполнения перед согласованием.":active.history==null?"Согласуйте изменения метаданных. XML будет проверен перед записью."
                     :"Согласовано "+session.drafts.stream().filter(d->d.reviewed).count()+" из "+session.drafts.size()
                     +"  ·  "+String.join(", ",active.selection.stream().map(Item::label).toList()));
             repeat.setEnabled(active.overlap!=null);
@@ -687,6 +687,8 @@ final class TransferWizard extends TitleAreaDialog {
     private void approve() {
         Draft draft=active;
         if(!work(true,m->{m.beginTask("Проверка черновика",IProgressMonitor.UNKNOWN);session.validate(draft);}))return;
+        if(draft.shared && !MessageDialog.openQuestion(getShell(),"Общая вставка",
+                "В одном блоке #Вставка находится код нескольких задач. Проверьте порядок выполнения и зависимости между операторами. Согласовать этот порядок?"))return;
         if(!draft.conflict.isBlank() && !MessageDialog.openQuestion(getShell(),"Разрешение конфликта",
                 "Записать в план отредактированный результат вместо пересекающихся правок внутри маркеров задачи?"))return;
         draft.reviewed=true;reviewLabels();navigation();
