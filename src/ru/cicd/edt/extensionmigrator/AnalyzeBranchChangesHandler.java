@@ -546,6 +546,16 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 Map.entry("informationregisters", "informationregister"),
                 Map.entry("accumulationregisters", "accumulationregister"),
                 Map.entry("forms", "form"), Map.entry("tabularsections", "tabularsection"));
+        int forms = parts.length - 3;
+        if (forms > 0 && "Forms".equalsIgnoreCase(parts[forms])) {
+            Path owner = projectRoot.resolve(path).normalize().getParent().getParent().getParent();
+            Path metadata = owner.resolve(owner.getFileName() + ".mdo");
+            if (!metadata.startsWith(projectRoot.normalize()) || !Files.isRegularFile(metadata)) return null;
+            try {
+                UUID form = StructureTransfer.formUuid(Files.readString(metadata), parts[forms + 1], false);
+                return modelObjects.get(form);
+            } catch (IOException ex) { return null; }
+        }
         var getName = mdObjectType.getMethod("getName");
         // Prefer the deepest metadata node in the path. For example,
         // Documents/<document>/Forms/<form>/Module.bsl belongs to the form,
@@ -1578,7 +1588,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
         private Change selectedChange;
         private boolean writingFile;
         private Table filesTable;
-        private org.eclipse.swt.widgets.Button batchButton,undoButton;
+        private org.eclipse.swt.widgets.Button batchButton,undoButton,verifyButton;
         private final java.util.Deque<TableItem> pending=new java.util.ArrayDeque<>();
         private record Written(IFile file,byte[] prior,String hash,String path,TaskUpdate.Draft history) {}
         private final java.util.Deque<Written> undoStack=new java.util.ArrayDeque<>();
@@ -1625,6 +1635,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             boolean canBorrow = borrowButton.isEnabled();
             filesTable.setEnabled(false);
             batchButton.setEnabled(false);
+            verifyButton.setEnabled(false);
             undoButton.setEnabled(false);
             replacementDraftButton.setEnabled(false);
             borrowButton.setEnabled(false);
@@ -1639,6 +1650,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                         borrowButton.setEnabled(canBorrow);
                         filesTable.setEnabled(true);
                         batchButton.setEnabled(true);
+                        verifyButton.setEnabled(true);
                         undoButton.setEnabled(!undoStack.isEmpty());
                         if (!event.getResult().isOK()) pending.clear();
                         setMessage("Файлов перенесено в этом окне: " + transferred.size());
@@ -1680,6 +1692,15 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             Map<String,List<BslMethodAnalyzer.MethodChange>> methods=new LinkedHashMap<>();
             for (Change c:changes) methods.put(c.path,c.changedMethods);
             dependencyGraph=Dependencies.graph(methods);
+            Map<String,String> sources=new LinkedHashMap<>();
+            for (Change c:changes) if (c.path.endsWith(".bsl"))
+                sources.put(c.path,c.changedMethods.stream().map(BslMethodAnalyzer.MethodChange::sourceText)
+                        .collect(java.util.stream.Collectors.joining("\n")));
+            for (Change c:changes) if (c.properties!=null && !c.properties.additions().isEmpty()) {
+                var names=new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+                for (var addition:c.properties.additions()) names.addAll(addition.names());
+                Dependencies.linkStructure(dependencyGraph,c.path,names,sources);
+            }
         }
 
         @Override
@@ -1735,7 +1756,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             });
 
             Composite actions=new Composite(content,SWT.NONE);
-            actions.setLayout(new GridLayout(2,false));
+            actions.setLayout(new GridLayout(3,false));
             actions.setLayoutData(new GridData(SWT.FILL,SWT.CENTER,true,false));
             batchButton=new org.eclipse.swt.widgets.Button(actions,SWT.PUSH);
             batchButton.setText("Перенести отмеченные…");
@@ -1761,6 +1782,9 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 if(last!=null && MessageDialog.openQuestion(getShell(),"Откат","Восстановить предыдущую версию "+last.file.getProjectRelativePath()+"?"))
                     undoModule(last.file,last.prior,last.hash,last.path,last.history);
             });
+            verifyButton=new org.eclipse.swt.widgets.Button(actions,SWT.PUSH);
+            verifyButton.setText("Проверить расширение…");
+            verifyButton.addListener(SWT.Selection,e->verifyExtension());
             Label infoLabel = new Label(content, SWT.NONE);
             infoLabel.setText("Информация о выбранном файле");
             fileInfo = new Text(content, SWT.BORDER | SWT.MULTI | SWT.READ_ONLY | SWT.WRAP | SWT.V_SCROLL);
@@ -1816,7 +1840,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
         private String dependencyWarning(Change change) {
             var needed=dependencyGraph.getOrDefault(change.path,List.of()).stream()
                     .filter(path->!transferred.contains(path)).toList();
-            return needed.isEmpty() ? change.dependencies : "Проверьте связанные изменения общих модулей:\n"
+            return needed.isEmpty() ? change.dependencies : "Сначала перенесите связанные изменения:\n"
                     + String.join("\n",needed)+"\n"+change.dependencies;
         }
 
@@ -1833,8 +1857,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             }
             if (replacementDraftButton != null && !replacementDraftButton.isDisposed()) {
                 boolean xml = change.properties != null;
-                replacementDraftButton.setText(xml ? "Перенести свойства…" : "Редактировать и перенести код…");
-                boolean available = xml ? !change.properties.edits().isEmpty()
+                replacementDraftButton.setText(xml ? "Перенести изменения…" : "Редактировать и перенести код…");
+                boolean available = xml ? change.properties.available()
                         && change.modelState.contains("найден в расширении:")
                         && !change.modelState.contains("недоступен для расширения")
                         && selectedTargetFile != null && selectedTargetFile.exists() : hasDraft;
@@ -2229,19 +2253,13 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             Path directory = file.getLocation().toFile().toPath().toAbsolutePath().normalize().getParent();
             Set<String> expectedUuids = new LinkedHashSet<>();
             expectedUuids.add(change.modelUuid.toString().toLowerCase(java.util.Locale.ROOT));
-            // EDT stores form metadata in Form.form under its owner document's folder;
-            // there may be no separate .mdo containing the form UUID. Accept the owner
-            // UUID as a secondary identity only for nested form metadata objects.
-            if (objectTypeEndsWith(change.modelObject, "Form")) {
-                Object container = eContainer(change.modelObject);
-                for (int depth = 0; depth < 4 && container != null; depth++) {
-                    UUID ownerUuid = mdObjectUuid(container);
-                    if (ownerUuid != null) {
-                        expectedUuids.add(ownerUuid.toString().toLowerCase(java.util.Locale.ROOT));
-                        break;
-                    }
-                    container = eContainer(container);
-                }
+            if (!directory.startsWith(root)) return false;
+            if ("Forms".equalsIgnoreCase(directory.getParent().getFileName().toString())) {
+                Path owner = directory.getParent().getParent();
+                Path metadata = owner.resolve(owner.getFileName() + ".mdo");
+                return owner.startsWith(root) && Files.isRegularFile(metadata)
+                        && change.modelUuid.equals(StructureTransfer.formUuid(Files.readString(metadata),
+                                directory.getFileName().toString(), true));
             }
             for (int depth = 0; depth < 6 && directory != null && directory.startsWith(root); depth++) {
                 try (var candidates = Files.newDirectoryStream(directory, "*.mdo")) {
@@ -2377,6 +2395,47 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             }
         }
 
+        private void verifyExtension() {
+            if (writingFile) return;
+            var writes = List.copyOf(undoStack);
+            for (Written item : writes) if (hasDirtyEditor(item.file)) {
+                MessageDialog.openWarning(getShell(), "Проверка расширения",
+                        "Сначала сохраните изменения в редакторе " + item.file.getProjectRelativePath());
+                return;
+            }
+            scheduleWrite(new Job("Проверка расширения в EDT") {
+                @Override protected IStatus run(IProgressMonitor monitor) {
+                    var issues = new LinkedHashSet<String>();
+                    try {
+                        if (!targetCommit.equals(LocalGit.commit(gitRoot,"HEAD"))
+                                || !target.ref.equals(currentBranch(gitRoot).ref))
+                            throw new IOException("Целевая ветка изменилась. Повторите анализ.");
+                        for (Written item : writes) {
+                            if (monitor.isCanceled()) return Status.CANCEL_STATUS;
+                            Change change = changes.stream().filter(c->c.path.equals(item.path)).findFirst().orElseThrow();
+                            if (!item.file.exists() || !item.hash.equals(fileHash(item.file)))
+                                issues.add("Файл изменился после переноса: " + item.path);
+                            if (!targetFileMatchesObject(change,item.file))
+                                issues.add("Не подтверждено заимствование: " + item.path);
+                        }
+                        String report = checkBuild(Set.of(),monitor);
+                        if (!report.isBlank()) issues.add(report);
+                    } catch (Exception ex) { issues.add(describeFailure(ex)); }
+                    if (monitor.isCanceled()) return Status.CANCEL_STATUS;
+                    Display.getDefault().asyncExec(()->{
+                        if (getShell()==null || getShell().isDisposed()) return;
+                        String summary = "Расширение " + extensionProject.getName()
+                                + "\nПроверено записей текущего сеанса: " + writes.size() + "\n\n";
+                        if (issues.isEmpty()) MessageDialog.openInformation(getShell(),"Проверка расширения",
+                                summary+"EDT не сообщила об ошибках. Применимость в базе 1С проверяется отдельно.");
+                        else MessageDialog.openWarning(getShell(),"Проверка расширения",
+                                summary+"Проверьте замечания, включая ранее существовавшие:\n"+String.join("\n",issues));
+                    });
+                    return Status.OK_STATUS;
+                }
+            });
+        }
+
         private Set<String> errors() throws Exception {
             Set<String> result = new LinkedHashSet<>();
             for (var m : extensionProject.findMarkers(org.eclipse.core.resources.IMarker.PROBLEM, true, IResource.DEPTH_INFINITE)) {
@@ -2406,7 +2465,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 boolean unknown = before.contains(MODEL_UNKNOWN) || current.contains(MODEL_UNKNOWN);
                 current.removeAll(before);
                 if (unknown) current.add(MODEL_UNKNOWN);
-                return current.stream().limit(10).collect(java.util.stream.Collectors.joining("\n"));
+                return current.stream().limit(10).collect(java.util.stream.Collectors.joining("\n"))
+                        + (current.size()>10 ? "\nЕщё замечаний: " + (current.size()-10) + ". См. панель ошибок EDT." : "");
             } catch (Exception ex) {
                 return "Проверка не завершена. " + describeFailure(ex);
             }
@@ -2532,7 +2592,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             }
             if (!MessageDialog.openConfirm(getShell(), "Внести изменения в расширение",
                     (dependencyWarning(selectedChange).isBlank() ? "" : dependencyWarning(selectedChange) + "\n\n")
-                            + (xml ? code + "\n\nОбновить свойства в файле:\n" : !plan.original().isEmpty() ? "Записать проверенный модуль расширения:\n" : file.exists() ? "Добавить черновик в файл:\n" : "Создать файл модуля и внести код:\n")
+                            + (xml ? code + "\n\nОбновить метаданные в файле:\n" : !plan.original().isEmpty() ? "Записать проверенный модуль расширения:\n" : file.exists() ? "Добавить черновик в файл:\n" : "Создать файл модуля и внести код:\n")
                             + file.getProjectRelativePath()
                             + "\n\nПредыдущая версия будет сохранена в локальной истории Eclipse. Продолжить?"))
                 return;
@@ -2568,6 +2628,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                         }
                         String updated;
                         if (xml) {
+                            if (!targetFileMatchesObject(writing, file))
+                                throw new IOException("Изменилось заимствование объекта. Повторите анализ.");
                             updated = PropertyTransfer.apply(writing.properties, oldText);
                         } else {
                             if (!plan.original().equals(oldText)) throw new IOException("Модуль изменился. Обновите план.");
@@ -2774,8 +2836,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             return !base.isBlank() && base.equals(source);
         }
 
-        private static String extensionGuidance(Change change) {
-            if (change.properties != null) return change.properties.description();
+        private String extensionGuidance(Change change) {
+            if (change.properties != null) return change.properties.description(handlerPrefix);
             if (!change.path.endsWith(".bsl"))
                 return "Для этого типа файла правила переноса BSL неприменимы; требуется отдельный анализ метаданных или формы.";
             StringBuilder guidance = new StringBuilder();
@@ -2842,7 +2904,21 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 if (selectedChange == null || writingFile) return;
                 String marker = taskMarker();
                 if (selectedChange.properties != null) {
-                    applySelectedDraft(selectedChange.properties.description(), null);
+                    IFile file = selectedTargetFile;
+                    Change change = selectedChange;
+                    try {
+                        new org.eclipse.jface.dialogs.ProgressMonitorDialog(getShell()).run(true, false, monitor -> {
+                            monitor.beginTask("Проверка структуры расширения", IProgressMonitor.UNKNOWN);
+                            try (var input = file.getContents()) {
+                                String xml = new String(input.readAllBytes(), Charset.forName(file.getCharset()));
+                                PropertyTransfer.apply(change.properties, xml);
+                            } catch (Exception ex) { throw new java.lang.reflect.InvocationTargetException(ex); }
+                            finally { monitor.done(); }
+                        });
+                        if (selectedChange == change) applySelectedDraft(change.properties.description(handlerPrefix), null);
+                    } catch (java.lang.reflect.InvocationTargetException ex) {
+                        MessageDialog.openError(getShell(), "Проверка структуры расширения", ex.getCause().getMessage());
+                    } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
                     return;
                 }
                 String initialCode = marker == null ? "" : renderTransferCode(selectedChange, marker);
@@ -3045,6 +3121,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             filesTable.setEnabled(false);
             borrowButton.setEnabled(false);
             batchButton.setEnabled(false);
+            verifyButton.setEnabled(false);
             replacementDraftButton.setEnabled(false);
             createBranchButton.setEnabled(false);
             undoButton.setEnabled(false);

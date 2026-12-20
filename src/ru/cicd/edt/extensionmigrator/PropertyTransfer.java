@@ -6,25 +6,38 @@ import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.*;
 import org.xml.sax.InputSource;
 
-/** Change existing presentation properties only. Never copy a configuration object into an extension. */
+/** Apply only reviewed property edits and separately verified structural additions. */
 final class PropertyTransfer {
     record Edit(String key, String oldValue, String value) {}
-    record Plan(List<Edit> edits, String reason) {
+    record Plan(List<Edit> edits, List<StructureTransfer.Addition> additions, String reason) {
+        Plan(List<Edit> edits,String reason) { this(edits,List.of(),reason); }
+        boolean available() { return reason.isBlank() && (!edits.isEmpty() || !additions.isEmpty()); }
+        String description(String prefix) {
+            String result=description();
+            if (additions.stream().allMatch(StructureTransfer.Addition::form)) return result;
+            if (prefix.isBlank()) return result+"\nНе удалось определить префикс расширения. Проверьте имена вручную.";
+            var unprefixed=additions.stream().filter(a->!a.form()).flatMap(a->a.names().stream())
+                    .filter(name->!name.regionMatches(true,0,prefix,0,prefix.length())).distinct().toList();
+            return unprefixed.isEmpty() ? result : result+"\nИмена без префикса «"+prefix+"»: "
+                    +String.join(", ",unprefixed)+". Имена сохранятся для совместимости с кодом. Сверьте правила проекта.";
+        }
         String description() {
             if (!reason.isBlank()) return reason;
-            return edits.stream().map(e -> e.key + "   " + e.oldValue + " → " + e.value)
+            return java.util.stream.Stream.concat(
+                    additions.stream().map(StructureTransfer.Addition::description),
+                    edits.stream().map(e -> e.key + "   " + e.oldValue + " → " + e.value))
                     .collect(java.util.stream.Collectors.joining("\n"));
         }
     }
 
-    private static Element parse(String xml) throws Exception {
+    static Element parse(String xml) throws Exception {
         var f = DocumentBuilderFactory.newInstance();
         f.setNamespaceAware(true);
         f.setFeature("http://apache.org/xml/features/disallow-doctype-decl",true);
         return f.newDocumentBuilder().parse(new InputSource(new StringReader(xml.replaceFirst("^\ufeff","")))).getDocumentElement();
     }
 
-    private static String child(Element node,String name) {
+    static String child(Element node,String name) {
         for (Node n=node.getFirstChild();n!=null;n=n.getNextSibling())
             if (n instanceof Element e && name.equals(e.getNodeName())) return e.getTextContent();
         return "";
@@ -44,7 +57,7 @@ final class PropertyTransfer {
             if (n instanceof Element nested) collect(nested,key,values,extension);
     }
 
-    private static Map<String,Element> index(Element root,boolean extension) {
+    static Map<String,Element> index(Element root,boolean extension) {
         var result = new LinkedHashMap<String,Element>();
         collect(root,"",result,extension);
         return result;
@@ -53,6 +66,10 @@ final class PropertyTransfer {
     static Plan plan(String base,String feature,String target,boolean form) {
         try {
             Element a=parse(base), b=parse(feature), c=parse(target);
+            StructureTransfer.normalize(a);
+            StructureTransfer.normalize(b);
+            StructureTransfer.normalize(c);
+            var additions=StructureTransfer.extract(a,b,c,form);
             Map<String,Element> old=index(a,false), next=index(b,false), release=index(c,false);
             List<Edit> edits=new ArrayList<>();
             for (var item: old.entrySet()) {
@@ -68,12 +85,12 @@ final class PropertyTransfer {
                 x.setTextContent(to);
             }
             if (!a.isEqualNode(b)) return new Plan(List.of(),"Изменены структура, связи или неподдерживаемые свойства. Перенесите файл через редактор EDT.");
-            return new Plan(List.copyOf(edits),edits.isEmpty() ? "Свойства уже учтены в релизе." : "");
+            return new Plan(List.copyOf(edits),additions,edits.isEmpty() && additions.isEmpty() ? "Свойства уже учтены в релизе." : "");
         } catch(Exception ex) { return new Plan(List.of(),"Невозможно сопоставить XML. " + ex.getMessage()); }
     }
 
     static String apply(Plan plan,String xml) throws Exception {
-        if (plan.edits.isEmpty()) throw new IOException(plan.reason);
+        if (!plan.available()) throw new IOException(plan.reason);
         Element root=parse(xml);
         var values=index(root,true);
         for (Edit edit:plan.edits) {
@@ -108,7 +125,7 @@ final class PropertyTransfer {
             result=result.substring(0,offset)+replacement+result.substring(offset+needle.length());
         }
         if (!root.isEqualNode(parse(result))) throw new IOException("Проверка результата XML не пройдена.");
-        return result;
+        return StructureTransfer.apply(plan.additions,result);
     }
     private static String escape(String text) {
         return text.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;");

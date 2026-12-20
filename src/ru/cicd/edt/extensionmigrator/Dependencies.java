@@ -54,6 +54,22 @@ final class Dependencies {
         return result;
     }
 
+    static void linkStructure(Map<String,List<String>> graph,String metadata,Set<String> names,
+            Map<String,String> sources) {
+        String directory=metadata.substring(0,metadata.lastIndexOf('/')+1);
+        sources.forEach((path,text)->{
+            if (!path.startsWith(directory) || !path.endsWith(".bsl")) return;
+            Matcher identifiers=Pattern.compile(ID).matcher(SKIP.matcher(text).replaceAll(" "));
+            while (identifiers.find()) {
+                if (!names.contains(identifiers.group())) continue;
+                var required=new LinkedHashSet<>(graph.getOrDefault(path,List.of()));
+                required.add(metadata);
+                graph.put(path,List.copyOf(required));
+                break;
+            }
+        });
+    }
+
     static List<String> order(Map<String,List<String>> graph,Set<String> selected,Set<String> done)
             throws IOException {
         List<String> result=new ArrayList<>();
@@ -65,7 +81,7 @@ final class Dependencies {
                 String path=it.next();
                 List<String> required=graph.getOrDefault(path,List.of());
                 for(String file:required) if (!done.contains(file) && !selected.contains(file))
-                    throw new IOException("Отметьте также связанный модуль "+file);
+                    throw new IOException("Отметьте также связанный файл "+file);
                 if (required.stream().anyMatch(left::contains)) continue;
                 result.add(path);
                 it.remove();

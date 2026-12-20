@@ -44,7 +44,7 @@ Invoke-JdkTool javac (@('-proc:none','-encoding','UTF-8','--release','17','-cp',
 New-Item -ItemType Directory "$work/tests" | Out-Null
 Invoke-JdkTool javac (@('-proc:none','-encoding','UTF-8','--release','17','-cp',"@$work/cp.txt",'-d',"$work/tests") + (Get-ChildItem src,tests -Recurse -Filter *.java).FullName)
 ('"'+("$work/tests;"+($cp -join ';')).Replace('\','/')+'"') | Set-Content "$work/testcp.txt" -Encoding utf8NoBOM
-foreach ($test in 'TransferTest','LocalGitTest','TaskUpdateTest') {
+foreach ($test in 'TransferTest','LocalGitTest','TaskUpdateTest','StructureTest') {
     Invoke-JdkTool java @('-cp',"@$work/testcp.txt","$id.$test")
 }
 Invoke-JdkTool jar @('cfm',"$source/plugins/$($id)_$version.jar",'META-INF/MANIFEST.MF','-C',"$work/classes",'.','plugin.xml')
