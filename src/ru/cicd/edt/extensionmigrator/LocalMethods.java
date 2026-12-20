@@ -19,8 +19,7 @@ final class LocalMethods {
         for (var method : methods) {
             if (!eligible(method)) continue;
             String name = method.name();
-            names.put(name.toLowerCase(Locale.ROOT), name.regionMatches(true, 0, prefix, 0, prefix.length())
-                    ? name : prefix + name);
+            names.put(name.toLowerCase(Locale.ROOT), FormBindings.target(name,prefix));
         }
         if (names.isEmpty()) return code;
         Pattern tokens = Pattern.compile("//[^\\n]*|\"(?:\"\"|[^\"])*\"|[\\p{L}_][\\p{L}\\p{N}_]*"

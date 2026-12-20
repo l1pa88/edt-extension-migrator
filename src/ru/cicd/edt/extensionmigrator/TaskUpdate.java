@@ -27,6 +27,42 @@ final class TaskUpdate {
     }
 
     static Draft prepare(Path history,String module,String marker,List<Part> parts) throws Exception {
+        return prepare(history,module,marker,parts,null);
+    }
+
+    static String insertHandler(String module,String region,String code) throws IOException {
+        var directives=Pattern.compile("(?imu)^\\h*#(Область|КонецОбласти|Region|EndRegion)\\b(?:\\h+([\\p{L}\\p{N}_]+))?").matcher(module);
+        int depth=0, position=-1, before=-1;
+        var order=List.of("обработчикисобытийэлементовшапкиформы","обработчикисобытийэлементовтаблицыформы",
+                "обработчикикомандформы","служебныепроцедурыифункции","инициализация");
+        int rank=order.indexOf(region.toLowerCase(Locale.ROOT));
+        boolean matching=false;
+        while (directives.find()) {
+            String type=directives.group(1);
+            if (type.equalsIgnoreCase("Область") || type.equalsIgnoreCase("Region")) {
+                if (depth++==0) {
+                    matching=region.equalsIgnoreCase(directives.group(2));
+                    String existing=Objects.toString(directives.group(2),"").toLowerCase(Locale.ROOT);
+                    if (before<0 && order.indexOf(existing)>rank) before=directives.start();
+                }
+            } else {
+                if (--depth<0) throw new IOException("Лишний конец области в модуле формы.");
+                if (depth==0 && matching) {
+                    if (position>=0) throw new IOException("Повторная область "+region+" в модуле формы.");
+                    position=directives.start();
+                }
+            }
+        }
+        if (depth!=0) throw new IOException("Незакрытая область в модуле формы.");
+        String block=code.stripTrailing()+"\n\n";
+        if (position>=0) return module.substring(0,position)+"\n"+block+module.substring(position);
+        if (before>=0) return module.substring(0,before)+"#Область "+region+"\n\n"+block
+                +"#КонецОбласти\n\n"+module.substring(before);
+        return module+(module.isEmpty()?"":module.endsWith("\n")?"\n":"\n\n")
+                +"#Область "+region+"\n\n"+block+"#КонецОбласти\n";
+    }
+
+    static Draft prepare(Path history,String module,String marker,List<Part> parts,PropertyTransfer.Plan form) throws Exception {
         String actual=lf(module);
         Pattern tag=Pattern.compile("(?im)^\\h*//\\h*"+Pattern.quote(marker)+"\\h*$");
         boolean repeat=tag.matcher(actual).find();
@@ -39,6 +75,16 @@ final class TaskUpdate {
             if (part.code.isBlank()) throw new IOException("Нет черновика для "+part.method.name());
             var patch=ControlledMerge.prepare(result,part.code,List.of(part.method));
             if (patch.original().isEmpty()) {
+                if (form!=null && LocalMethods.eligible(part.method)) {
+                    var binding=form.additions().stream().filter(a->a.handlers().stream()
+                            .anyMatch(part.method.name()::equalsIgnoreCase)).findFirst();
+                    if (binding.isPresent()) {
+                        String region=binding.get().tag().equals("formCommands")
+                                ? "ОбработчикиКомандФормы" : "ОбработчикиСобытийЭлементовШапкиФормы";
+                        result=insertHandler(result,region,part.code);
+                        continue;
+                    }
+                }
                 result+=result.isEmpty() ? "" : result.endsWith("\n") ? "\n" : "\n\n";
                 result+=part.code.stripTrailing()+"\n";
             } else result=patch.apply(result,patch.preview());

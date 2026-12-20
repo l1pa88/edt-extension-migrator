@@ -26,7 +26,7 @@ public class StructureTest {
               <name>Расш_Проверки</name>
               <synonym><key>ru</key><value>Проверки</value></synonym>
             """+ATTRIBUTE.replace("dac5b686","15c5b686")+"</tabularSections>\n";
-    private static final String FIELD="""
+    static final String FIELD="""
             <items xsi:type="form:FormField">
               <name>Расш_Поле</name>
               <id>42350</id>
@@ -41,7 +41,7 @@ public class StructureTest {
               <extInfo xsi:type="form:CheckBoxFieldExtInfo"/>
             </items>
             """;
-    private static final String FORM_ATTRIBUTE="""
+    static final String FORM_ATTRIBUTE="""
             <attributes>
               <name>Расш_Флаг</name>
               <title><key>ru</key><value>Проверка</value></title>

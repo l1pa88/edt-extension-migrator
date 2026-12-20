@@ -11,11 +11,12 @@ import static ru.cicd.edt.extensionmigrator.PropertyTransfer.*;
 
 /** Addition-only changes. Existing siblings and extension identities are immutable. */
 final class StructureTransfer {
-    record Addition(String parent,String parentType,String tag,String name,String anchor,String xml,boolean form,List<String> names) {
+    record Addition(String parent,String parentType,String tag,String name,String anchor,String xml,boolean form,List<String> names,List<String> handlers) {
         String description() {
             String label=switch(tag) {
                 case "attributes" -> form ? "Реквизит формы" : "Реквизит";
                 case "tabularSections" -> "Табличная часть";
+                case "formCommands" -> "Команда формы";
                 case "items" -> "Элемент формы";
                 default -> throw new IllegalStateException(tag);
             };
@@ -46,7 +47,7 @@ final class StructureTransfer {
         catch (Exception ex) { throw new IOException("Не удалось проверить UUID формы "+name,ex); }
     }
 
-    private static List<Element> children(Element parent) {
+    static List<Element> children(Element parent) {
         List<Element> nodes=new ArrayList<>();
         for(Node n=parent.getFirstChild();n!=null;n=n.getNextSibling())
             if(n instanceof Element e) nodes.add(e);
@@ -65,8 +66,8 @@ final class StructureTransfer {
     private static boolean allowed(Element parent,Element e,boolean form) {
         String tag=e.getNodeName();
         boolean root=parent.getParentNode() instanceof Document;
-        if(form) return root && tag.equals("attributes") || tag.equals("items") &&
-                (root || parent.getAttribute("xsi:type").equals("form:FormGroup"));
+        if(form) return root && Set.of("attributes","formCommands").contains(tag) || tag.equals("items") &&
+                (root || parent.getNodeName().equals("autoCommandBar") || parent.getAttribute("xsi:type").equals("form:FormGroup"));
         if(root) return Set.of("Document","Catalog","Report","DataProcessor").contains(parent.getLocalName())
                 && Set.of("attributes","tabularSections").contains(tag);
         return parent.getNodeName().equals("tabularSections") && tag.equals("attributes");
@@ -85,11 +86,13 @@ final class StructureTransfer {
             if (types.getLength()!=1 || !Set.of("Boolean","String","Number","Date").contains(types.item(0).getTextContent()))
                 throw new IOException("Проверьте ссылочный или составной тип реквизита "+name+" в EDT.");
         }
-        if (node.getNodeName().equals("items") && !Set.of("form:FormField","form:FormGroup","form:Decoration")
+        if (node.getNodeName().equals("items") && !Set.of("form:FormField","form:FormGroup","form:Decoration","form:Button")
                 .contains(node.getAttribute("xsi:type"))) throw new IOException("Неподдерживаемый тип элемента "+name);
         if (node.getNodeName().equals("tabularSections") && node.getElementsByTagName("producedTypes").getLength()!=1)
             throw new IOException("У табличной части отсутствует описание типов "+name);
-        for (String tag:List.of("handlers","action","commandName","commands","formCommands","extension","objectBelonging",
+        if (!form) for (String tag:List.of("handlers","action","commandName"))
+            if (node.getElementsByTagName(tag).getLength()!=0) throw new IOException("Недопустимая связь "+tag);
+        for (String tag:List.of("commands","formCommands","extension","objectBelonging",
                 "choiceParameters","choiceParameterLinks","linksByType","columns","additionalColumns","customProperties"))
             if (node.getElementsByTagName(tag).getLength()!=0)
                 throw new IOException("Связь "+tag+" у «"+name+"» требует ручного переноса в EDT.");
@@ -141,7 +144,9 @@ final class StructureTransfer {
                     if (uri!=null) fragment.setAttributeNS("http://www.w3.org/2000/xmlns/","xmlns:"+prefix,uri);
                 }
                 result.add(new Addition(key,parent.getAttribute("xsi:type"),tag,name,anchor,serialize(fragment),form,
-                        all(e).stream().map(n->child(n,"name")).filter(n->!n.isBlank()).toList()));
+                        all(e).stream().filter(n->!form || !child(n,"id").isBlank()).map(n->child(n,"name"))
+                                .filter(n->!n.isBlank()).toList(),
+                        form ? FormBindings.handlers(e).stream().map(Element::getTextContent).toList() : List.of()));
                 parent.removeChild(e);
             }
         }
@@ -158,12 +163,17 @@ final class StructureTransfer {
         return out.toString().strip();
     }
 
-    private static List<Element> all(Element root) {
+    static List<Element> all(Element root) {
         var result=new ArrayList<Element>();
         result.add(root);
         NodeList list=root.getElementsByTagName("*");
         for(int i=0;i<list.getLength();i++) result.add((Element)list.item(i));
         return result;
+    }
+
+    private static String scopedName(Element element) {
+        String tag=element.getNodeName();
+        return (Set.of("attributes","formCommands").contains(tag)?tag:"items")+":"+child(element,"name");
     }
 
     private static void assignIds(Element root,Element fragment,boolean form) throws IOException {
@@ -173,14 +183,14 @@ final class StructureTransfer {
             String id=child(existing,"id");
             if (id.matches("\\d+")) {
                 ids.add(Integer.parseInt(id));
-                names.add(child(existing,"name"));
+                names.add(scopedName(existing));
             }
         }
         int next=1000001;
         for(Element e:all(fragment)) {
             if (form && e.getNodeName().equals("id")) {
                 String name=child((Element)e.getParentNode(),"name");
-                if (name.isBlank() || !names.add(name)) throw new IOException("Неоднозначное имя элемента формы "+name);
+                if (name.isBlank() || !names.add(scopedName((Element)e.getParentNode()))) throw new IOException("Неоднозначное имя элемента формы "+name);
                 while(ids.contains(next)) next++;
                 e.setTextContent(Integer.toString(next));
                 ids.add(next++);
@@ -234,7 +244,7 @@ final class StructureTransfer {
         throw new IOException("Не найдено место для добавления элемента.");
     }
 
-    static String apply(List<Addition> changes,String xml) throws Exception {
+    static String apply(List<Addition> changes,String xml,String module,String prefixName) throws Exception {
         for(Addition change:changes) {
             Element root=parse(xml);
             Element parent=index(root,true).get(change.parent);
@@ -244,7 +254,10 @@ final class StructureTransfer {
                     || parent.getAttribute("extendedConfigurationObject").isBlank()))
                 throw new IOException("Не подтверждено заимствование "+change.parent);
             Element fragment=parse(change.xml);
-            if (change.form) checkBindings(root,fragment,changes);
+            if (change.form) {
+                checkBindings(root,fragment,changes);
+                FormBindings.bind(root,fragment,changes,module,prefixName);
+            }
             assignIds(root,fragment,change.form);
             Element before=anchor(parent,change);
             int at=offset(xml,root,parent,before);

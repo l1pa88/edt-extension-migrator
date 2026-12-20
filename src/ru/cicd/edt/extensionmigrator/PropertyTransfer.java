@@ -12,8 +12,12 @@ final class PropertyTransfer {
     record Plan(List<Edit> edits, List<StructureTransfer.Addition> additions, String reason) {
         Plan(List<Edit> edits,String reason) { this(edits,List.of(),reason); }
         boolean available() { return reason.isBlank() && (!edits.isEmpty() || !additions.isEmpty()); }
+        List<String> handlers() {
+            return additions.stream().flatMap(a->a.handlers().stream()).distinct().toList();
+        }
         String description(String prefix) {
             String result=description();
+            for (String name:handlers()) result+="\nОбработчик формы: "+name+" → "+FormBindings.target(name,prefix);
             if (additions.stream().allMatch(StructureTransfer.Addition::form)) return result;
             if (prefix.isBlank()) return result+"\nНе удалось определить префикс расширения. Проверьте имена вручную.";
             var unprefixed=additions.stream().filter(a->!a.form()).flatMap(a->a.names().stream())
@@ -90,6 +94,10 @@ final class PropertyTransfer {
     }
 
     static String apply(Plan plan,String xml) throws Exception {
+        return apply(plan,xml,"","");
+    }
+
+    static String apply(Plan plan,String xml,String module,String prefix) throws Exception {
         if (!plan.available()) throw new IOException(plan.reason);
         Element root=parse(xml);
         var values=index(root,true);
@@ -125,7 +133,7 @@ final class PropertyTransfer {
             result=result.substring(0,offset)+replacement+result.substring(offset+needle.length());
         }
         if (!root.isEqualNode(parse(result))) throw new IOException("Проверка результата XML не пройдена.");
-        return StructureTransfer.apply(plan.additions,result);
+        return StructureTransfer.apply(plan.additions,result,module,prefix);
     }
     private static String escape(String text) {
         return text.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;");

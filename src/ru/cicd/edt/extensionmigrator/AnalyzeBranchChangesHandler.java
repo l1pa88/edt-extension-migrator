@@ -1699,6 +1699,15 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             for (Change c:changes) if (c.properties!=null && !c.properties.additions().isEmpty()) {
                 var names=new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
                 for (var addition:c.properties.additions()) names.addAll(addition.names());
+                if (!c.properties.handlers().isEmpty()) {
+                    String module=c.path.substring(0,c.path.lastIndexOf('/')+1)+"Module.bsl";
+                    var handlers=c.properties.handlers();
+                    Dependencies.linkFormHandlers(dependencyGraph,c.path,handlers,
+                            methods.getOrDefault(module,List.of()).stream()
+                                    .map(BslMethodAnalyzer.MethodChange::name).toList());
+                    // Command and button names often coincide with the procedure declaration.
+                    for (String handler:handlers) names.remove(handler);
+                }
                 Dependencies.linkStructure(dependencyGraph,c.path,names,sources);
             }
         }
@@ -2528,7 +2537,28 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             scheduleWrite(job);
         }
 
-        private void applySelectedDraft(String code, TaskUpdate.Draft plan) {
+        private record HandlerModule(IFile file,String hash,String text) {
+            void verify() throws Exception {
+                if (file!=null && !hash.equals(fileHash(file)))
+                    throw new IOException("Модуль формы изменился после проверки. Повторите перенос формы.");
+            }
+        }
+
+        private HandlerModule handlerModule(Change change,IFile form) throws Exception {
+            if (change.properties.handlers().isEmpty()) return new HandlerModule(null,"","");
+            IFile module=form.getParent().getFile(new org.eclipse.core.runtime.Path("Module.bsl"));
+            if (!module.exists()) throw new IOException("Сначала перенесите обработчики в модуль формы: "
+                    +String.join(", ",change.properties.handlers()));
+            String hash=fileHash(module);
+            try (var input=module.getContents()) {
+                var snapshot=new HandlerModule(module,hash,
+                        new String(input.readAllBytes(),Charset.forName(module.getCharset())));
+                snapshot.verify();
+                return snapshot;
+            }
+        }
+
+        private void applySelectedDraft(String code, TaskUpdate.Draft plan, HandlerModule handlers) {
             if (selectedChange == null) return;
             String marker = taskMarker();
             IFile file = targetModuleFile(selectedChange);
@@ -2609,7 +2639,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                         if (hasDirtyBaseFiles()) throw new IOException("Основной проект содержит незакоммиченные изменения; повторите анализ после их фиксации.");
                         if (file.exists() && file.isReadOnly()) throw new IOException("Файл расширения недоступен для записи.");
                         final boolean[] dirtyEditor = { false };
-                        Display.getDefault().syncExec(() -> dirtyEditor[0] = hasDirtyEditor(file));
+                        Display.getDefault().syncExec(() -> dirtyEditor[0] = hasDirtyEditor(file)
+                                || handlers!=null && handlers.file!=null && hasDirtyEditor(handlers.file));
                         if (dirtyEditor[0]) throw new IOException("Файл расширения открыт с несохранёнными изменениями.");
                         if (!expectedHash.equals(fileHash(file)))
                             throw new IOException("Файл расширения изменился после анализа; повторите анализ.");
@@ -2630,7 +2661,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                         if (xml) {
                             if (!targetFileMatchesObject(writing, file))
                                 throw new IOException("Изменилось заимствование объекта. Повторите анализ.");
-                            updated = PropertyTransfer.apply(writing.properties, oldText);
+                            handlers.verify();
+                            updated = PropertyTransfer.apply(writing.properties, oldText, handlers.text, handlerPrefix);
                         } else {
                             if (!plan.original().equals(oldText)) throw new IOException("Модуль изменился. Обновите план.");
                             String delimiter=oldText.contains("\r\n") ? "\r\n" : "\n";
@@ -2645,6 +2677,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                             throw new IOException("Файл или ветка изменились во время проверки.");
                         if (!sourceCommit.equals(LocalGit.commit(gitRoot,source)))
                             throw new IOException("Исходная ветка обновилась после анализа. Постройте план заново.");
+                        if (xml) handlers.verify();
                         writeModuleContents(file, oldText, updated, charset, monitor);
                         String hash = fileHash(file);
                         String reportText;
@@ -2906,16 +2939,18 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 if (selectedChange.properties != null) {
                     IFile file = selectedTargetFile;
                     Change change = selectedChange;
+                    HandlerModule[] snapshot = new HandlerModule[1];
                     try {
                         new org.eclipse.jface.dialogs.ProgressMonitorDialog(getShell()).run(true, false, monitor -> {
                             monitor.beginTask("Проверка структуры расширения", IProgressMonitor.UNKNOWN);
                             try (var input = file.getContents()) {
                                 String xml = new String(input.readAllBytes(), Charset.forName(file.getCharset()));
-                                PropertyTransfer.apply(change.properties, xml);
+                                snapshot[0]=handlerModule(change,file);
+                                PropertyTransfer.apply(change.properties, xml, snapshot[0].text, handlerPrefix);
                             } catch (Exception ex) { throw new java.lang.reflect.InvocationTargetException(ex); }
                             finally { monitor.done(); }
                         });
-                        if (selectedChange == change) applySelectedDraft(change.properties.description(handlerPrefix), null);
+                        if (selectedChange == change) applySelectedDraft(change.properties.description(handlerPrefix), null, snapshot[0]);
                     } catch (java.lang.reflect.InvocationTargetException ex) {
                         MessageDialog.openError(getShell(), "Проверка структуры расширения", ex.getCause().getMessage());
                     } catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
@@ -2942,14 +2977,17 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                     Path state=Activator.getDefault().getStateLocation().toFile().toPath();
                     Path history=TaskUpdate.location(state,selectedTargetFile.getLocationURI()+"|"+extensionBranch+"|"+marker);
                     TaskUpdate.Draft plan;
-                    try { plan=TaskUpdate.prepare(history,module,marker,parts); }
+                    String formPath=selectedChange.path.substring(0,selectedChange.path.lastIndexOf('/')+1)+"Form.form";
+                    var formPlan=changes.stream().filter(c->c.path.equals(formPath) && c.properties!=null)
+                            .map(Change::properties).findFirst().orElse(null);
+                    try { plan=TaskUpdate.prepare(history,module,marker,parts,formPlan); }
                     catch (IOException conflict) {
                         String incoming=parts.stream().map(TaskUpdate.Part::code).collect(java.util.stream.Collectors.joining());
                         new DraftEditorDialog(getShell(),marker,incoming,module,conflict.getMessage()).open();
                         return;
                     }
                     DraftEditorDialog editor = new DraftEditorDialog(getShell(), marker, plan.preview(),module,null);
-                    if (editor.open() == Window.OK) applySelectedDraft(editor.getDraftCode(), plan);
+                    if (editor.open() == Window.OK) applySelectedDraft(editor.getDraftCode(), plan, null);
                 } catch (Exception ex) {
                     MessageDialog.openError(getShell(), "Сверка с расширением", describeFailure(ex));
                 }

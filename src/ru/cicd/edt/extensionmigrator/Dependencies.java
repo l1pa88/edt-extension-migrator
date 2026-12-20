@@ -54,6 +54,15 @@ final class Dependencies {
         return result;
     }
 
+    static void linkFormHandlers(Map<String,List<String>> graph,String form,
+            List<String> handlers,List<String> changedMethods) {
+        if (handlers.stream().noneMatch(name->changedMethods.stream().anyMatch(name::equalsIgnoreCase))) return;
+        String module=form.substring(0,form.lastIndexOf('/')+1)+"Module.bsl";
+        var required=new LinkedHashSet<>(graph.getOrDefault(form,List.of()));
+        required.add(module);
+        graph.put(form,List.copyOf(required));
+    }
+
     static void linkStructure(Map<String,List<String>> graph,String metadata,Set<String> names,
             Map<String,String> sources) {
         String directory=metadata.substring(0,metadata.lastIndexOf('/')+1);
@@ -86,7 +95,7 @@ final class Dependencies {
                 result.add(path);
                 it.remove();
             }
-            if (prior==left.size()) throw new IOException("Циклические вызовы. Согласуйте перенос вручную: "+String.join(", ",left));
+            if (prior==left.size()) throw new IOException("Циклические зависимости. Согласуйте перенос вручную: "+String.join(", ",left));
         }
         return result;
     }
