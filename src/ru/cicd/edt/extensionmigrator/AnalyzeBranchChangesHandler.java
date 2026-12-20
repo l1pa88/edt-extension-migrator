@@ -1069,6 +1069,11 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             String projectPrefix,
             IProgressMonitor monitor)
             throws IOException, InterruptedException {
+        return readChanges(root,base,source,methodBase,projectPrefix,monitor,Map.of());
+    }
+
+    static List<Change> readChanges(Path root,String base,String source,String methodBase,String projectPrefix,
+            IProgressMonitor monitor,Map<String,String> decisions) throws IOException,InterruptedException {
         monitor.subTask("Сравнение деревьев Git");
         var files = LocalGit.changes(root,base,source,projectPrefix,monitor);
         monitor.worked(50);
@@ -1099,32 +1104,38 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                         String targetText = LocalGit.read(root, methodBase, path, monitor);
                         String sourceText = LocalGit.read(root, source, path, monitor);
                         MergeTextResult merged = mergeText(root, monitor, targetText, baseText, sourceText);
+                        if (!merged.clean() && decisions.containsKey(path))
+                            merged=new MergeTextResult(true,decisions.get(path));
                         if (!merged.clean()) {
                             methodAnalysis = "Трёхстороннее слияние конфликтует: основной проект целевой ветки "
                                     + "и feature-ветка изменили пересекающиеся участки. Черновик для файла не сформирован; "
                                     + "сначала требуется ручное согласование.";
-                        } else if (merged.text().replace("\r\n","\n").equals(targetText.replace("\r\n","\n"))) {
+                        } else if (!decisions.containsKey(path) && merged.text().replace("\r\n","\n").equals(targetText.replace("\r\n","\n"))) {
                             included=true;
                             methodAnalysis="После трёхстороннего слияния код основной конфигурации не изменился.";
                         } else {
-                            BslMethodAnalyzer.Result taskAnalysis = BslMethodAnalyzer.compare(baseText, sourceText);
-                            BslMethodAnalyzer.Result transferAnalysis = BslMethodAnalyzer.compare(targetText, merged.text());
-                            changedMethods = BslMethodAnalyzer.restoreSourceFormatting(merged.text(), transferAnalysis.methods());
-                            BslMethodAnalyzer.verifyChanges(targetText,merged.text(),changedMethods);
-                            for (var method : changedMethods) {
-                                if (method.newLine() < 1) continue;
-                                List<String> context = compilationContext(merged.text(), method.newLine());
-                                if (method.oldLine() > 0 && !context.equals(compilationContext(targetText, method.oldLine())))
-                                    throw new IOException("Изменились условия компиляции метода " + method.name());
-                                guards.put(method.newLine(), generationContext(merged.text(),method.newLine()));
+                            if(decisions.containsKey(path) && merged.text().equals(targetText.replace("\r\n","\n"))) {
+                                methodAnalysis="Сохранён код релиза по решению разработчика.";
+                            } else {
+                                BslMethodAnalyzer.Result taskAnalysis = BslMethodAnalyzer.compare(baseText, sourceText);
+                                BslMethodAnalyzer.Result transferAnalysis = BslMethodAnalyzer.compare(targetText, merged.text());
+                                changedMethods = BslMethodAnalyzer.restoreSourceFormatting(merged.text(), transferAnalysis.methods());
+                                BslMethodAnalyzer.verifyChanges(targetText,merged.text(),changedMethods);
+                                for (var method : changedMethods) {
+                                    if (method.newLine() < 1) continue;
+                                    List<String> context = compilationContext(merged.text(), method.newLine());
+                                    if (method.oldLine() > 0 && !context.equals(compilationContext(targetText, method.oldLine())))
+                                        throw new IOException("Изменились условия компиляции метода " + method.name());
+                                    guards.put(method.newLine(), generationContext(merged.text(),method.newLine()));
+                                }
+                                methodAnalysis = (decisions.containsKey(path)?"Пересечения согласованы. ":"Трёхстороннее слияние без конфликтов. ")+"Дельта задачи (предок → feature):\n"
+                                        + BslMethodAnalyzer.describe(taskAnalysis)
+                                        + "\nИзменения для переноса (основной проект целевой ветки → результат слияния):\n"
+                                        + BslMethodAnalyzer.describe(new BslMethodAnalyzer.Result(changedMethods,
+                                                transferAnalysis.baseDirectives(), transferAnalysis.sourceDirectives(),
+                                                transferAnalysis.baseHasSyntaxErrors(), transferAnalysis.sourceHasSyntaxErrors(),
+                                                transferAnalysis.syntaxErrorDetails()));
                             }
-                            methodAnalysis = "Трёхстороннее слияние без конфликтов. Дельта задачи (предок → feature):\n"
-                                    + BslMethodAnalyzer.describe(taskAnalysis)
-                                    + "\nИзменения для переноса (основной проект целевой ветки → результат слияния):\n"
-                                    + BslMethodAnalyzer.describe(new BslMethodAnalyzer.Result(changedMethods,
-                                            transferAnalysis.baseDirectives(), transferAnalysis.sourceDirectives(),
-                                            transferAnalysis.baseHasSyntaxErrors(), transferAnalysis.sourceHasSyntaxErrors(),
-                                            transferAnalysis.syntaxErrorDetails()));
                         }
                     } catch (InterruptedException ex) {
                         throw ex;
@@ -1920,6 +1931,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             UUID modelUuid, Object modelObject, String methodAnalysis,
             List<BslMethodAnalyzer.MethodChange> changedMethods, Map<Integer, List<String>> guards,
             PropertyTransfer.Plan properties, String dependencies, boolean included) {
+        boolean conflict(){return methodAnalysis!=null && methodAnalysis.startsWith("Трёхстороннее слияние конфликтует");}
+        boolean declined(){return methodAnalysis!=null && methodAnalysis.startsWith("Сохранён код релиза по решению");}
         Change(String status,String path,String kind,String modelState,String diff,UUID modelUuid,Object modelObject,
                 String methodAnalysis,List<BslMethodAnalyzer.MethodChange> changedMethods,Map<Integer,List<String>> guards,
                 PropertyTransfer.Plan properties,String dependencies) {

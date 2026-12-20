@@ -38,6 +38,12 @@ public class WizardSmokeTest {
         try (Git git=Git.init().setDirectory(root.toFile()).call()) {
             var wizard=new TransferWizard(parent,null);
             wizard.create();
+            var overlaps=LocalGit.conflicts("Релиз\n","Предок\n","Задача\n");
+            check(overlaps.blocks().get(0).ancestor().equals("Предок\n"));
+            var dialog=wizard.new FragmentDialog(parent,overlaps,0,null);
+            dialog.create();
+            check(((StyledText)field(dialog,"editor")).getText().strip().equals("Релиз"));
+            dialog.close();
             var project=project();
             var input=new TransferSession.Input(project,project,root,new Branch("release/1.0.6.345","release/1.0.6.345"),
                     "feature/AFLT-2_Тест","dev");
@@ -52,6 +58,10 @@ public class WizardSmokeTest {
             Tree tree=(Tree)field(wizard,"tree");
             var group=tree.getItem(0).getItem(0).getItem(0);
             check(group.getItemCount()==2);
+            var find=(Text)field(wizard,"find");
+            find.setText("вторая");
+            check(tree.getSelection()[0]==group.getItem(1) && group.getItem(0).getChecked());
+            find.setText("");
             var first=group.getItem(0);
             first.setChecked(false);
             Event e=new Event();e.item=first;e.detail=org.eclipse.swt.SWT.CHECK;
@@ -79,6 +89,14 @@ public class WizardSmokeTest {
             git.add().addFilepattern(".").call();
             String tip=git.commit().setAuthor("Test","test@example.org").setCommitter("Test","test@example.org").setMessage("task").call().name();
             var included=readChanges(root,base,tip,tip,"project",new org.eclipse.core.runtime.NullProgressMonitor());
+            Files.writeString(file,"Процедура Первая()\n А = 2;\nКонецПроцедуры\n");
+            git.add().addFilepattern(".").call();
+            String release=git.commit().setAuthor("Test","test@example.org").setCommitter("Test","test@example.org").setMessage("release").call().name();
+            var m=new org.eclipse.core.runtime.NullProgressMonitor();
+            var blocked=readChanges(root,base,tip,release,"project",m);
+            check(blocked.get(0).conflict());
+            var kept=readChanges(root,base,tip,release,"project",m,Map.of(c.path(),Files.readString(file)));
+            check(kept.get(0).declined() && !kept.get(0).included());
             var done=new TransferSession(input,tip,tip,"project","dev",included);
             check(done.plan.complete() && done.plan.included.size()==1);
             field(wizard,"session",done);

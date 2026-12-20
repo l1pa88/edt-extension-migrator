@@ -187,6 +187,57 @@ final class LocalGit {
         return out.toString(StandardCharsets.UTF_8);
     }
 
+    record Overlap(int releaseLine,int taskLine,String release,String task,String ancestor) {}
+    record Conflicts(List<String> fixed,List<Overlap> blocks) {
+        String resolve(List<String> choices) throws IOException {
+            if(choices.size()!=blocks.size() || fixed.size()!=blocks.size()+1)
+                throw new IOException("Согласуйте все пересечения.");
+            StringBuilder result=new StringBuilder(fixed.get(0));
+            for(int i=0;i<choices.size();i++) {
+                String choice=choices.get(i);
+                if(choice==null || choice.lines().anyMatch(l->l.stripLeading().matches("(<<<<<<<|=======|>>>>>>>|[|]{7}).*")))
+                    throw new IOException("Проверьте решение для участка "+(i+1));
+                choice=choice.replace("\r\n","\n").replace('\r','\n');
+                result.append(choice);
+                if(!choice.isEmpty() && !choice.endsWith("\n") && !fixed.get(i+1).isEmpty()) result.append('\n');
+                result.append(fixed.get(i+1));
+            }
+            return result.toString();
+        }
+    }
+
+    static Conflicts conflicts(String target,String base,String source) throws IOException {
+        var texts=List.of(raw(base),raw(target),raw(source));
+        var merged=new MergeAlgorithm().merge(RawTextComparator.DEFAULT,texts.get(0),texts.get(1),texts.get(2));
+        var fixed=new ArrayList<String>();
+        var overlaps=new ArrayList<Overlap>();
+        StringBuilder plain=new StringBuilder();
+        String left=null,ancestor="";
+        int line=0;
+        for(var chunk:merged) {
+            int seq=chunk.getSequenceIndex(),begin=chunk.getBegin(),end=chunk.getEnd();
+            var text=texts.get(seq);
+            String fragment=begin==end?"":text.getString(begin,end,false);
+            switch(chunk.getConflictState()) {
+                case NO_CONFLICT -> plain.append(fragment);
+                case FIRST_CONFLICTING_RANGE -> {
+                    if(seq!=1 || left!=null) throw new IOException("Не удалось выделить участок релиза.");
+                    fixed.add(plain.toString());plain.setLength(0);
+                    left=fragment;line=begin+1;
+                }
+                case BASE_CONFLICTING_RANGE -> ancestor=fragment;
+                case NEXT_CONFLICTING_RANGE -> {
+                    if(seq!=2 || left==null) throw new IOException("Не удалось выделить участок задачи.");
+                    overlaps.add(new Overlap(line,begin+1,left,fragment,ancestor));left=null;ancestor="";
+                }
+                default -> throw new IOException("Неизвестный вид пересечения.");
+            }
+        }
+        if(left!=null || overlaps.isEmpty()) throw new IOException("Обновите план переноса.");
+        fixed.add(plain.toString());
+        return new Conflicts(List.copyOf(fixed),List.copyOf(overlaps));
+    }
+
     private static RawText raw(String value) {
         return new RawText(value.replace("\r\n","\n").getBytes(StandardCharsets.UTF_8));
     }

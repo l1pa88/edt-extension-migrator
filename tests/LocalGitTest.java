@@ -38,6 +38,12 @@ public class LocalGitTest {
             LocalGit.checkout(root,branch,false,base);
             check(LocalGit.merge("1\nБ\nВ\nГ\n","А\nБ\nВ\nГ\n","А\nБ\nВ\nД\n",null).equals("1\nБ\nВ\nД\n"));
             check(LocalGit.merge("1\n","2\n","3\n",null)==null);
+            var blocks=LocalGit.conflicts("Р\r\nБ\nВ\nГ\nД\nЕ\nЖ\nЗ\nИ\n","А\nБ\nВ\nГ\nД\nЕ\nЖ\nЗ\nИ\n","Т\nБ\nВ\nГ\nД\nЕ\nЖ\nЗ\nЯ\n");
+            check(blocks.blocks().size()==1 && blocks.blocks().get(0).release().equals("Р\n"));
+            check(blocks.resolve(java.util.List.of("Выбор")).equals("Выбор\nБ\nВ\nГ\nД\nЕ\nЖ\nЗ\nЯ\n"));
+            var pair=LocalGit.conflicts("Р\nБ\nВ\nГ\nД\nЕ\nЖ\nЗ\nР","А\nБ\nВ\nГ\nД\nЕ\nЖ\nЗ\nИ","Т\nБ\nВ\nГ\nД\nЕ\nЖ\nЗ\nТ");
+            check(pair.blocks().size()==2 && pair.resolve(java.util.List.of("Т","Р")).equals("Т\nБ\nВ\nГ\nД\nЕ\nЖ\nЗ\nР"));
+            try { pair.resolve(java.util.List.of("<<<<<<<","Р"));throw new AssertionError(); } catch(java.io.IOException expected) {}
         } finally {
             try (var files=Files.walk(root)) {
                 for (Path path:files.sorted(Comparator.reverseOrder()).toList()) {

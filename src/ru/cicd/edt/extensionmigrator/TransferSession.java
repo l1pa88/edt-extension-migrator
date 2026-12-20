@@ -23,6 +23,9 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         final String key;
         String original="",release="",result="",problem="",conflict="",hash;
         TaskUpdate.Draft history;
+        LocalGit.Conflicts overlap;
+        List<String> answers=List.of();
+        boolean resolved,partial;
         boolean reviewed;
         Draft(Change change,List<Item> items) {
             this.change=change; selection=List.copyOf(items);key=TransferPlan.signature(items);
@@ -41,10 +44,17 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
     final Set<String> finished=new LinkedHashSet<>();
     List<Draft> drafts=List.of();
     List<Change> missing=List.of();
+    final Map<String,String> decisions=new LinkedHashMap<>();
+    private String ancestor;
+    private Input input;
     boolean switched;
     String activeHead;
 
     static TransferSession analyze(Input in,IProgressMonitor monitor) throws Exception {
+        return analyze(in,monitor,Map.of());
+    }
+
+    private static TransferSession analyze(Input in,IProgressMonitor monitor,Map<String,String> decisions) throws Exception {
         monitor.beginTask("Анализ изменений",1000);
         if (!in.current.ref().equals(LocalGit.current(in.root))) throw new IOException("Изменилась текущая ветка.");
         if (!in.project.getName().equals(readBaseProject(in.extension))
@@ -53,12 +63,36 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         String head=LocalGit.commit(in.root,"HEAD"), tip=LocalGit.commit(in.root,in.source);
         String fork=taskBase(in.root,in.dev,tip,monitor);
         String prefix=in.root.relativize(in.project.getLocation().toFile().toPath()).toString().replace('\\','/');
-        var changes=readChanges(in.root,fork,tip,head,prefix,monitor);
+        var changes=readChanges(in.root,fork,tip,head,prefix,monitor,decisions);
         if (monitor.isCanceled()) throw new InterruptedException();
         if (changes.isEmpty()) throw new IOException("В выбранной ветке нет изменений основного проекта относительно предка.");
         var enriched=enrichWithModels(in.project,in.extension,prefix,changes,monitor);
         if (monitor.isCanceled()) throw new InterruptedException();
-        return new TransferSession(in,head,tip,prefix,in.dev.replace("refs/heads/","")+" · "+fork.substring(0,10),enriched);
+        var result=new TransferSession(in,head,tip,prefix,in.dev.replace("refs/heads/","")+" · "+fork.substring(0,10),enriched);
+        result.ancestor=fork;result.input=in;result.decisions.putAll(decisions);
+        return result;
+    }
+
+    LocalGit.Conflicts overlaps(String path,IProgressMonitor m) throws Exception {
+        return LocalGit.conflicts(LocalGit.read(gitRoot,targetCommit,path,m),LocalGit.read(gitRoot,ancestor,path,m),
+                LocalGit.read(gitRoot,sourceCommit,path,m));
+    }
+
+    TransferSession resolve(String path,String text,IProgressMonitor m) throws Exception {
+        var choices=new LinkedHashMap<>(decisions);
+        choices.put(path,text);
+        var next=analyze(input,m,choices);
+        if(!next.targetCommit.equals(targetCommit)||!next.sourceCommit.equals(sourceCommit)||!next.ancestor.equals(ancestor))
+            throw new IOException("Ветки изменились. Обновите план на первом шаге.");
+        var file=next.plan.files.get(path);
+        if(file==null || file.methodAnalysis().startsWith("AST-анализ BSL недоступен"))
+            throw new IOException(file==null?"Файл исчез из плана.":file.methodAnalysis());
+        for(var item:next.plan.items) if(!item.file.path().equals(path))
+            for(var old:plan.items) if(item.key().equals(old.key()) && item.options.contains(old.choice)) {
+                item.checked=old.checked;item.choice=old.choice;break;
+            }
+        cache.forEach((key,draft)->{if(!draft.change.path().equals(path))next.cache.put(key,draft);});
+        return next;
     }
 
     TransferSession(Input in,String head,String tip,String prefix,String label,List<Change> changes) throws Exception {
@@ -146,13 +180,15 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         var properties=layout==null?null:layout.properties();
         Path state=Activator.getDefault().getStateLocation().toFile().toPath();
         Path history=TaskUpdate.location(state,dest.getLocationURI()+"|"+extensionBranch+"|"+taskMarker());
-        if (methods.size()!=c.changedMethods().size() && d.original.contains("// "+taskMarker()))
-            throw new IOException("Повторный перенос требует выбора всех методов задачи, чтобы сохранить ранее перенесённый код.");
-        try {d.history=TaskUpdate.prepare(history,d.original,taskMarker(),parts,properties);}
+        d.partial=methods.size()!=c.changedMethods().size() && d.original.lines().anyMatch(line->
+                line.strip().matches("(?i)//\\h*"+java.util.regex.Pattern.quote(taskMarker())));
+        try {d.history=TaskUpdate.prepare(history,d.original,taskMarker(),parts,properties,false,d.partial);}
         catch(IOException ex) {
-            try { d.history=TaskUpdate.prepare(history,d.original,taskMarker(),parts,properties,true); }
+            try { d.history=TaskUpdate.prepare(history,d.original,taskMarker(),parts,properties,true,d.partial); }
             catch(IOException blocked) {throw ex;}
-            d.conflict="Пересечение с ручными изменениями. Сверьте результат с текущим модулем и подтвердите решение.";
+            d.overlap=LocalGit.conflicts(d.original,d.history.prior().generated(),d.history.state().generated());
+            d.answers=Collections.nCopies(d.overlap.blocks().size(),null);
+            d.conflict="Нажмите «Согласовать пересечения…», чтобы объединить задачу с текущим модулем.";
         }
         d.result=d.history.preview();
     }
@@ -160,8 +196,14 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
     void validate(Draft d) throws Exception {
         if (!d.problem.isEmpty()) throw new IOException(d.problem);
         if(d.history==null) return;
+        if(d.overlap!=null && !d.resolved)throw new IOException("Сначала согласуйте пересечения.");
         String text=d.result.replace("\r\n","\n").replace('\r','\n');
         ControlledMerge.protect(d.history.preview(),text,taskMarker());
+        if(d.partial) {
+            var names=d.selection.stream().map(Item::label).toList();
+            if(!ControlledMerge.outsideSelected(d.history.preview(),names).equals(ControlledMerge.outsideSelected(text,names)))
+                throw new IOException("В черновике изменён невыбранный метод.");
+        }
         if (!controlledBase(text).equals(controlledBase(d.history.preview())) || !structure(text).equals(structure(d.history.preview())))
             throw new IOException("Изменены сигнатуры, директивы или контролируемый исходный код.");
         if(text.lines().anyMatch(l->l.matches("^(<<<<<<<|=======|>>>>>>>).*")))
@@ -252,6 +294,7 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         } catch(Exception ex) {
             events.add(new Event("Конфликт",stage,describeFailure(ex),null));
         }
+        for(var c:plan.declined) events.add(new Event("Пропущено",c.path(),c.methodAnalysis(),null));
         for(var c:plan.included) events.add(new Event("Уже в релизе",c.path(),c.methodAnalysis(),null));
         for(var item:plan.items) if(!item.checked||!finished.contains(item.file.path())) {
             boolean conflict=item.options.isEmpty() && item.file.methodAnalysis()!=null

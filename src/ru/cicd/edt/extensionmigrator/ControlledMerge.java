@@ -83,6 +83,39 @@ final class ControlledMerge {
         return new Plan(preview, original);
     }
 
+    private record Handler(int from,int to,String text) {}
+    private static Handler controlled(String module,String name) throws IOException {
+        var matcher=HANDLER.matcher(module);
+        Handler result=null;
+        while(matcher.find()) {
+            if(!name.equalsIgnoreCase(matcher.group(2)))continue;
+            var end=END.matcher(module);
+            if(result!=null || !matcher.group(1).equalsIgnoreCase("ИзменениеИКонтроль") || !end.find(matcher.end()))
+                throw new IOException("Для частичного обновления нужен один перехват &ИзменениеИКонтроль метода "+name);
+            result=new Handler(matcher.start(),end.end(),module.substring(matcher.start(),end.end()));
+        }
+        if(result==null)throw new IOException("В истории нет контролируемого перехвата "+name+". Выберите все методы.");
+        return result;
+    }
+
+    static String replaceSelected(String previous,String generated,String name,Pattern tag) throws IOException {
+        Handler old=controlled(previous,name), next=controlled(generated,name);
+        if(!tag.matcher(old.text).find() || !tag.matcher(next.text).find()
+                || !context(previous,old.from).equals(context(generated,next.from))
+                || !parse(old.text).base.equals(parse(next.text).base))
+            throw new IOException("Изменились условия или основа перехвата "+name+". Выполните полную сверку.");
+        return previous.substring(0,old.from)+next.text+previous.substring(old.to);
+    }
+
+    static String outsideSelected(String module,List<String> names) throws IOException {
+        var handlers=new ArrayList<Handler>();
+        for(String name:names)handlers.add(controlled(module,name));
+        handlers.sort(Comparator.comparingInt(Handler::from).reversed());
+        var result=new StringBuilder(module);
+        for(var h:handlers)result.replace(h.from,h.to,"");
+        return result.toString();
+    }
+
     private static List<String> context(String code, int start) throws IOException {
         String prefix = code.substring(0,start);
         List<String> lines = prefix.lines().toList();

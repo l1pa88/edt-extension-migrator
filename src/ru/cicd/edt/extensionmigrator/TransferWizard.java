@@ -30,12 +30,13 @@ final class TransferWizard extends TitleAreaDialog {
     private Composite body;
     private Label route,sourceInfo,planInfo,reviewInfo,summary;
     private Combo projects,extensions,branches,draftList,way;
-    private Text search,info,confirmation,resultInfo;
+    private Text search,info,confirmation,resultInfo,find;
+    private Label matches;
     private Tree tree;
     private TreeEditor cell;
     private StyledText release,diff,result,planDiff;
     private Table outcomes;
-    private Button confirm,showCurrent;
+    private Button confirm,showCurrent,resolve,repeat;
     private int step;
     private final Map<String,IProject> main=new TreeMap<>(), related=new TreeMap<>();
     private List<String> local=List.of();
@@ -109,7 +110,7 @@ final class TransferWizard extends TitleAreaDialog {
         setErrorMessage(null);setTitle("Шаг "+(page+1)+" из 5. "+TITLES[page]);
         setMessage(switch(page) {
             case 0 -> "Выберите локальную ветку задачи. Основой переноса служит текущая ветка проекта.";
-            case 1 -> session.plan.complete()?"Все изменения уже есть в основной конфигурации. Нажмите «Готово» или «Назад» для выбора другой задачи.":session.plan.items.stream().allMatch(i->i.options.isEmpty())?"Выберите строку, чтобы увидеть причину и дальнейшие действия. Автоматический перенос недоступен.":"Отметьте объекты или отдельные методы. Выберите строку метода для изменения директивы.";
+            case 1 -> session.plan.complete()?"Изменений для записи нет. Нажмите «Готово» или «Назад» для выбора другой задачи.":session.plan.items.stream().allMatch(i->i.options.isEmpty())?"Выберите строку, чтобы увидеть причину и дальнейшие действия. Автоматический перенос недоступен.":"Отметьте объекты или отдельные методы. Выберите строку метода для изменения директивы.";
             case 2 -> "Сверьте каждый файл. Код разрешено редактировать внутри парных маркеров задачи.";
             case 3 -> "До нажатия кнопки применения рабочие файлы и ветки остаются без изменений.";
             default -> "Для перехода к ошибке EDT дважды щёлкните строку с маркером. Откат доступен до закрытия окна.";
@@ -242,11 +243,20 @@ final class TransferWizard extends TitleAreaDialog {
         planInfo=label(page,"");
         var split=new SashForm(page,SWT.HORIZONTAL);split.setLayoutData(fill());
         var left=area(split,1);
+        var lookup=area(left,4);lookup.setLayoutData(across());
+        find=new Text(lookup,SWT.SEARCH|SWT.ICON_CANCEL|SWT.BORDER);
+        find.setMessage("Объект, метод или директива");find.setLayoutData(across());
+        matches=label(lookup,"");matches.setLayoutData(new GridData(72,SWT.DEFAULT));
+        button(lookup,"↑",()->findMatch(-1));
+        button(lookup,"↓",()->findMatch(1));
+        find.addListener(SWT.Modify,e->findMatch(0));
+        find.addListener(SWT.DefaultSelection,e->{if(e.detail!=SWT.ICON_CANCEL)findMatch(1);});
         tree=new Tree(left,SWT.CHECK|SWT.FULL_SELECTION|SWT.BORDER|SWT.V_SCROLL|SWT.H_SCROLL);
         tree.setLayoutData(fill());tree.setHeaderVisible(true);tree.setLinesVisible(true);
         var name=new TreeColumn(tree,SWT.LEFT);name.setText("Объект / метод");name.setWidth(385);
         var mode=new TreeColumn(tree,SWT.LEFT);mode.setText("Способ переноса");mode.setWidth(205);
         tree.addListener(SWT.Resize,e->name.setWidth(Math.max(290,tree.getClientArea().width-mode.getWidth()-4)));
+        resolve=button(left,"Разрешить пересечения…",this::resolveSelected);resolve.setEnabled(false);
         var actions=area(left,3);actions.setLayoutData(across());
         button(actions,"Выбрать доступные",()->checkAll(true));
         button(actions,"Снять все",()->checkAll(false));
@@ -294,6 +304,27 @@ final class TransferWizard extends TitleAreaDialog {
                 showRow(row);
             }
         });
+    }
+
+    private void findMatch(int step) {
+        String query=find.getText().strip().toLowerCase(Locale.ROOT);
+        matches.setText("");
+        if(query.isEmpty() || tree==null)return;
+        var found=new ArrayList<TreeItem>();
+        var rows=new ArrayDeque<>(Arrays.asList(tree.getItems()));
+        while(!rows.isEmpty()) {
+            var row=rows.removeFirst();
+            Object value=row.getData();
+            String text=value instanceof Item i?i.name()+" "+i.choice:value instanceof Change c?c.path()+" "+row.getText():"";
+            if((text+" "+row.getText(1)).toLowerCase(Locale.ROOT).contains(query))found.add(row);
+            for(int i=row.getItemCount()-1;i>=0;i--)rows.addFirst(row.getItem(i));
+        }
+        if(found.isEmpty()) {matches.setText("Нет");return;}
+        int at=tree.getSelectionCount()==0?-1:found.indexOf(tree.getSelection()[0]);
+        int index=step==0||at<0?0:Math.floorMod(at+step,found.size());
+        var row=found.get(index);
+        closeCell();tree.setSelection(row);tree.showItem(row);showRow(row);
+        matches.setText((index+1)+" / "+found.size());
     }
 
     private void closeCell() {
@@ -347,10 +378,19 @@ final class TransferWizard extends TitleAreaDialog {
             if(!manual.isEmpty()) {
                 var section=row(null,"⚠  Требуют ручного решения · "+manual.size());
                 for(var item:manual) {
-                    var r=row(section,item.name());r.setData(item);r.setText(1,"Вручную");
+                    var r=row(section,item.name());r.setData(item);r.setText(1,item.file.conflict()?"Разрешить…":"Вручную");
                     if(first==null)first=r;
                 }
                 section.setExpanded(groups.isEmpty());
+            }
+            if(!session.plan.declined.isEmpty()) {
+                var section=row(null,"Сохранён код релиза · "+session.plan.declined.size());
+                for(var c:session.plan.declined) {
+                    var r=row(section,TransferPlan.module(c.path())+" · "+String.join(" / ",TransferPlan.parents(c.path())));
+                    r.setData(c);r.setText(1,"По решению автора");
+                    if(first==null) first=r;
+                }
+                section.setExpanded(true);
             }
             if(!session.plan.included.isEmpty()) {
                 var section=row(null,"Уже в основной конфигурации · "+session.plan.included.size());
@@ -362,6 +402,7 @@ final class TransferWizard extends TitleAreaDialog {
                 section.setExpanded(true);
             }
             if(first!=null){tree.setSelection(first);showRow(first);}
+            findMatch(0);
             updateChecks();
         } finally {tree.setRedraw(true);}
     }
@@ -384,21 +425,26 @@ final class TransferWizard extends TitleAreaDialog {
     private void updateChecks() {
         int count=0,total=0;
         for(var row:tree.getItems()){int[] n=refresh(row);count+=n[0];total+=n[1];}
-        planInfo.setText(session.plan.complete()?"Уже в "+session.target.ref()+" · "+session.plan.included.size()+"   —   ветка и файлы останутся без изменений":"Уже в релизе "+session.plan.included.size()+"  ·  Выбрано "+count+" из "+total+"  ·  Вручную "+(session.plan.items.size()-total)
+        planInfo.setText(session.plan.complete()?"Уже в "+session.target.ref()+" · "+session.plan.included.size()+"   ·   Оставлен релиз "+session.plan.declined.size()+"   —   ветка и файлы останутся без изменений":"Уже в релизе "+session.plan.included.size()+"  ·  Выбрано "+count+" из "+total+"  ·  Вручную "+(session.plan.items.size()-total)
                 +"  ·  Сравнение "+session.diffBase+" → "+session.source+"  ·  "+session.action());
         setErrorMessage(null);navigation();
     }
     private void showRow(TreeItem row) {
+        resolve.setEnabled(row.getData() instanceof Item selected && (selected.file.conflict() || session.decisions.containsKey(selected.file.path())) || row.getData() instanceof Change c && session.decisions.containsKey(c.path()));
         way.removeAll();way.setEnabled(false);
         if(row.getData() instanceof Item i) {
             if(i.method!=null && !i.options.isEmpty()) {
                 way.setItems(i.options.stream().map(n->n.equals("Новый метод")?n:"&"+n).toArray(String[]::new));
                 way.select(i.options.indexOf(i.choice));way.setEnabled(i.options.size()>1);
             }
-            info.setText((i.options.isEmpty()?TransferPlan.guidance(i)+"\n\n":"")+i.file.path()+"\n\n"+i.note);
+            info.setText((i.options.isEmpty()?TransferPlan.guidance(i)+"\n\n":TransferPlan.explain(i))+i.file.path()+"\n\n"+i.note);
             planDiff.setText(TransferPlan.diff(i.file.diff()));
             if(i.method!=null) scroll(planDiff,i.label());
         } else if(row.getData() instanceof Change c) {
+            if(c.declined()) {
+                info.setText("Вы оставили код релиза. Для пересмотра нажмите «Разрешить пересечения…».");
+                planDiff.setText(TransferPlan.diff(c.diff()));return;
+            }
             if(c.included()) {
                 info.setText("Перенос не нужен. "+c.methodAnalysis()+"\nНиже показаны изменения задачи относительно предка. В "+session.target.ref()+" они уже учтены.\n\n"+c.path());
                 planDiff.setText(TransferPlan.diff(c.diff()));
@@ -449,6 +495,101 @@ final class TransferWizard extends TitleAreaDialog {
         int at=text.getText().toLowerCase(Locale.ROOT).indexOf(term.toLowerCase(Locale.ROOT));
         text.setTopIndex(at<0?0:Math.max(0,text.getLineAtOffset(at)-4));
     }
+    private final Map<String,List<String>> edits=new HashMap<>();
+    private void resolveSelected() {
+        if(tree.getSelectionCount()!=1)return;
+        Object selected=tree.getSelection()[0].getData();
+        String path=selected instanceof Item item?item.file.path():((Change)selected).path();
+        var data=new LocalGit.Conflicts[1];
+        if(!work(true,m->data[0]=session.overlaps(path,m)))return;
+        var model=data[0];
+        String key=session.targetCommit+"/"+session.sourceCommit+"/"+session.diffBase+"/"+path;
+        var values=new ArrayList<>(edits.getOrDefault(key,Collections.nCopies(model.blocks().size(),null)));
+        int index=0;
+        while(index<values.size()) {
+            var dialog=new FragmentDialog(getShell(),model,index,values.get(index));
+            if(dialog.open()!=IDialogConstants.OK_ID)return;
+            values.set(index,dialog.value);
+            index+=dialog.previous?-1:1;
+        }
+        var prior=session;
+        if(prior.cache.values().stream().anyMatch(d->d.change.path().equals(path) && d.history!=null && !d.history.preview().equals(d.result))
+                && !MessageDialog.openQuestion(getShell(),"Пересчёт","Черновик этого файла содержит правки. Перестроить его по новому решению?"))return;
+        var updated=new TransferSession[1];
+        edits.put(key,List.copyOf(values));
+        if(!work(true,m->updated[0]=prior.resolve(path,model.resolve(values),m)))return;
+        session=updated[0];active=null;find.setText("");buildTree();show(1);
+        selectPath(tree.getItems(),path);
+    }
+
+    private boolean selectPath(TreeItem[] rows,String path) {
+        for(var row:rows) {
+            Object value=row.getData();
+            if(value instanceof Item i && i.file.path().equals(path) || value instanceof Change c && c.path().equals(path)) {
+                tree.setSelection(row);tree.showItem(row);showRow(row);return true;
+            }
+            if(selectPath(row.getItems(),path))return true;
+        }
+        return false;
+    }
+
+    final class FragmentDialog extends TitleAreaDialog {
+        private final LocalGit.Conflicts model;
+        private final int index;
+        private StyledText editor;
+        private String value;
+        private boolean previous,extension;
+        FragmentDialog(Shell parent,LocalGit.Conflicts model,int index,String value) {
+            super(parent);this.model=model;this.index=index;this.value=value;
+            setShellStyle(getShellStyle()|SWT.RESIZE|SWT.MAX);
+        }
+        @Override protected Point getInitialSize() {
+            Rectangle r=getShell().getMonitor().getClientArea();
+            return new Point(Math.min(1280,r.width-40),Math.min(760,r.height-60));
+        }
+        @Override protected Control createDialogArea(Composite parent) {
+            var container=(Composite)super.createDialogArea(parent);
+            var block=model.blocks().get(index);
+            setTitle("Пересечение "+(index+1)+" из "+model.blocks().size());
+            setMessage("Согласуйте нижний фрагмент. Остальной код объединяется автоматически. Пустой результат удаляет спорные строки.");
+            var pane=new SashForm(container,SWT.VERTICAL);pane.setLayoutData(fill());
+            var compare=new SashForm(pane,SWT.HORIZONTAL);
+            var a=area(compare,1);label(a,(extension?"Расширение":"Релиз")+" · строка "+block.releaseLine());
+            var ancestor=area(compare,1);label(ancestor,extension?"Предыдущий перенос":"Общий предок · до изменений");
+            code(ancestor,false).setText(block.ancestor());
+            var b=area(compare,1);label(b,"Задача · строка "+block.taskLine());
+            var left=code(a,false);var right=code(b,false);
+            String before=model.fixed().get(index),after=model.fixed().get(index+1);
+            String context=before.lines().skip(Math.max(0,before.lines().count()-4)).collect(java.util.stream.Collectors.joining("\n"));
+            if(!context.isEmpty()) context+="\n";
+            String tail=after.lines().limit(4).collect(java.util.stream.Collectors.joining("\n"));
+            for(var view:List.of(left,right)) {
+                String part=view==left?block.release():block.task();
+                view.setText(context+part+tail);
+                int start=(int)context.lines().count(),count=(int)part.lines().count();
+                if(count>0)view.setLineBackground(start,count,view==left?color(84,39,43):color(31,67,46));
+            }
+            var lower=area(pane,1);
+            var bar=area(lower,3);bar.setLayoutData(across());
+            label(bar,"Результат · только спорные строки");
+            button(bar,extension?"Оставить текущий код":"Оставить релиз",()->editor.setText(block.release()));
+            button(bar,"Принять задачу",()->editor.setText(block.task()));
+            editor=code(lower,false);editor.setEditable(true);
+            editor.setText(value==null?block.release():value);
+            return container;
+        }
+        @Override protected void createButtonsForButtonBar(Composite parent) {
+            if(index>0)createButton(parent,BACK,"Назад",false);
+            createButton(parent,IDialogConstants.OK_ID,index+1==model.blocks().size()?"Пересчитать план":"Следующий участок",false);
+            createButton(parent,IDialogConstants.CANCEL_ID,"Отмена",false);
+        }
+        @Override protected void buttonPressed(int id) {
+            if(id==BACK || id==IDialogConstants.OK_ID) {
+                value=editor.getText();previous=id==BACK;okPressed();
+            } else super.buttonPressed(id);
+        }
+    }
+
     private void reviewPage() {
         var page=pages[2];
         var bar=area(page,4);bar.setLayoutData(across());
@@ -462,11 +603,17 @@ final class TransferWizard extends TitleAreaDialog {
         var b=area(split,1);label(b,"Изменения задачи");diff=code(b,true);
         var c=area(split,1);label(c,"Результат в расширении");result=code(c,false);
         split.setWeights(31,34,35);
-        var actions=area(page,3);actions.setLayoutData(across());
+        var actions=area(page,4);actions.setLayoutData(across());
+        repeat=button(actions,"Согласовать пересечения…",this::resolveRepeat);
         confirm=button(actions,"Согласовать и продолжить →",this::approve);
         button(actions,"Восстановить черновик",()->{
-            if(active!=null && active.history!=null && MessageDialog.openQuestion(getShell(),"Черновик","Сбросить правки текущего черновика?"))
-                result.setText(active.history.preview());
+            if(active!=null && active.history!=null && MessageDialog.openQuestion(getShell(),"Черновик","Сбросить правки текущего черновика?")) {
+                if(active.overlap!=null) {
+                    active.resolved=false;active.answers=Collections.nCopies(active.overlap.blocks().size(),null);
+                    active.conflict="Согласуйте пересечения с текущим модулем.";
+                    result.setEditable(false);result.setText(active.history.preview());
+                } else result.setText(active.history.preview());
+            }
         });
         button(actions,"Исключить файл",()->{
             if(active==null)return;
@@ -485,6 +632,28 @@ final class TransferWizard extends TitleAreaDialog {
             reviewLabels();navigation();
         });
     }
+    private void resolveRepeat() {
+        var d=active;
+        var model=d.overlap;
+        if(d.resolved && !MessageDialog.openQuestion(getShell(),"Пересмотр решения","Заново собрать черновик по участкам? Правки в правой панели будут сброшены."))return;
+        var choices=new ArrayList<>(d.answers);
+        int index=0;
+        while(index<choices.size()) {
+            var dialog=new FragmentDialog(getShell(),model,index,choices.get(index));
+            dialog.extension=true;
+            if(dialog.open()!=IDialogConstants.OK_ID)return;
+            choices.set(index,dialog.value);
+            index+=dialog.previous?-1:1;
+        }
+        try {
+            String text=model.resolve(choices);
+            ControlledMerge.protect(d.history.preview(),text,session.taskMarker());
+            d.answers=List.copyOf(choices);
+            d.resolved=true;
+            d.conflict="Пересечения согласованы. Проверьте результат перед применением.";
+            result.setEditable(true);result.setText(text);setErrorMessage(null);
+        } catch(IOException ex) {setErrorMessage(ex.getMessage());}
+    }
     private void leftText() {
         release.setText(showCurrent.getSelection()?active.original:active.release);
         scroll(release,active.selection.get(0).label());
@@ -498,7 +667,8 @@ final class TransferWizard extends TitleAreaDialog {
                     !active.conflict.isBlank()?"⚠ "+active.conflict:active.history==null?"Согласуйте изменения метаданных. XML будет проверен перед записью."
                     :"Согласовано "+session.drafts.stream().filter(d->d.reviewed).count()+" из "+session.drafts.size()
                     +"  ·  "+String.join(", ",active.selection.stream().map(Item::label).toList()));
-            confirm.setEnabled(active.problem.isBlank());
+            repeat.setEnabled(active.overlap!=null);
+            confirm.setEnabled(active.problem.isBlank() && (active.overlap==null || active.resolved));
         }
         pages[2].layout(true,true);
     }
@@ -508,7 +678,7 @@ final class TransferWizard extends TitleAreaDialog {
         try {
             active=session.drafts.get(index);reviewLabels();
             leftText();diff.setText(TransferPlan.diff(active.change.diff()));
-            result.setEditable(active.history!=null && active.problem.isBlank());
+            result.setEditable(active.history!=null && active.problem.isBlank() && (active.overlap==null || active.resolved));
             result.setText(active.problem.isBlank()?active.result:active.problem
                     +"\n\nВернитесь в план для выбора другого способа или исключите этот файл.");
             scroll(diff,active.selection.get(0).label());scroll(result,session.taskMarker()==null?"":session.taskMarker());

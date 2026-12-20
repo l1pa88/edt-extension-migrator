@@ -68,6 +68,11 @@ final class TaskUpdate {
 
     static Draft prepare(Path history,String module,String marker,List<Part> parts,PropertyTransfer.Plan form,
             boolean resolveOverlap) throws Exception {
+        return prepare(history,module,marker,parts,form,resolveOverlap,false);
+    }
+
+    static Draft prepare(Path history,String module,String marker,List<Part> parts,PropertyTransfer.Plan form,
+            boolean resolveOverlap,boolean partial) throws Exception {
         String actual=lf(module);
         Pattern tag=Pattern.compile("(?im)^\\h*//\\h*"+Pattern.quote(marker)+"\\h*$");
         boolean repeat=tag.matcher(actual).find();
@@ -94,6 +99,12 @@ final class TaskUpdate {
                 result+=part.code.stripTrailing()+"\n";
             } else result=patch.apply(result,patch.preview());
         }
+        if (partial && repeat) {
+            String selected=previous.generated;
+            for(var part:parts)
+                selected=ControlledMerge.replaceSelected(selected,result,part.method.name(),tag);
+            result=selected;
+        }
         State next=new State(baseline,result);
         if (repeat) {
             if (previous.generated.equals(result)) throw new IOException("Изменения задачи уже перенесены. Ручные правки сохранены.");
@@ -107,6 +118,11 @@ final class TaskUpdate {
             if (result==null) throw new IOException("Новая версия задачи пересекается с ручными правками или другой задачей. Модуль сохранён без изменений.");
             if (tag.matcher(result).results().count()!=tag.matcher(next.generated).results().count())
                 throw new IOException("Количество блоков задачи после слияния не совпадает. Сверьте изменения вручную.");
+        }
+        if (partial && repeat) {
+            var names=parts.stream().map(p->p.method.name()).toList();
+            if(!ControlledMerge.outsideSelected(actual,names).equals(ControlledMerge.outsideSelected(result,names)))
+                throw new IOException("Изменился код вне выбранных перехватов. Требуется полная сверка.");
         }
         BslChecks.structure(result,marker);
         if (result.equals(actual)) throw new IOException("Все изменения задачи уже внесены.");

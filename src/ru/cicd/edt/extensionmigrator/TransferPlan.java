@@ -71,11 +71,13 @@ final class TransferPlan {
     final List<Item> items=new ArrayList<>();
     final Map<String,Change> files=new LinkedHashMap<>();
     final List<Change> included=new ArrayList<>();
-    boolean complete() {return !included.isEmpty() && items.isEmpty();}
+    final List<Change> declined=new ArrayList<>();
+    boolean complete() {return (!included.isEmpty() || !declined.isEmpty()) && items.isEmpty();}
     final List<Change> links=new ArrayList<>();
     TransferPlan(MigrationEngine engine) {
         for(var c:engine.changes) {
             files.put(c.path(),c);
+            if(c.declined()){declined.add(c);continue;}
             if (c.included()) {included.add(c);continue;}
             if ("Связь".equals(c.status())) {links.add(c);continue;}
             boolean allowed=(isAdoptableMissing(c)||c.modelState().contains("найден в расширении:"))
@@ -97,11 +99,23 @@ final class TransferPlan {
         }
     }
 
+    static String explain(Item i) {
+        if(i.method==null || i.options.isEmpty())return "";
+        String reason=switch(i.choice) {
+            case "Перед" -> "Добавленные операторы выполнятся до исходного метода.";
+            case "После" -> "Добавленные операторы выполнятся после исходного метода.";
+            case "ИзменениеИКонтроль" -> "Изменённые строки будут выделены вставками и удалениями. При обновлении релиза потребуется сверка контролируемого кода.";
+            case "Вместо" -> "Расширение заменит весь метод. При обновлении релиза проверьте, что новые правки основной конфигурации сохранены.";
+            default -> "Метод добавлен в задаче. Проверьте вызовы и зависимости.";
+        };
+        return (i.options.get(0).equals(i.choice)?"Рекомендовано":"Выбрано вручную")+" · "+i.choice+"\n"+reason+"\n\n";
+    }
+
     static String guidance(Item i) {
         var c=i.file;
         String analysis=Objects.toString(c.methodAnalysis(),"");
         if (analysis.startsWith("Трёхстороннее слияние конфликтует"))
-            return "Задача и релиз меняют одни и те же строки. Сверьте diff с модулем релиза и согласуйте правки в отдельной фича-ветке. Повторите анализ.";
+            return "Задача и релиз меняют одни и те же строки. Нажмите «Разрешить пересечения…». Выберите вариант для каждого участка и пересчитайте план.";
         if (analysis.startsWith("AST-анализ BSL недоступен"))
             return analysis+"\nПроверьте синтаксис модуля и условия компиляции в EDT. После исправления обновите список на первом шаге и повторите анализ.";
         if (c.path().contains("/Roles/")) return "Права автоматически не меняются. Сверьте изменения роли с правами релиза в EDT.";

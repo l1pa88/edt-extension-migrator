@@ -38,6 +38,10 @@ public class TaskUpdateTest {
             reject(()->TaskUpdate.prepare(key,manual.replace("Б = 4;","Б = 6;"),TASK,b));
             var resolved=TaskUpdate.prepare(key,first.preview().replace("Б = 4;","Б = 6;"),TASK,b,null,true);
             check(resolved.preview().contains("Б = 5;"));
+            var overlap=LocalGit.conflicts(resolved.original(),resolved.prior().generated(),resolved.state().generated());
+            String custom=overlap.resolve(List.of(" Б = 7;"));
+            ControlledMerge.protect(resolved.preview(),custom,TASK);
+            check(custom.contains("Б = 7;") && !custom.contains("Б = 5;"));
             reject(()->TaskUpdate.prepare(key,manual.replace("Б = 4;","Б = 6;"),TASK,b,null,true));
             update.remember();
             update.undo();
@@ -57,7 +61,16 @@ public class TaskUpdateTest {
             var pair=render(BASE+"\n"+BASE.replace("Тест","ТестДва"),
                     (BASE+"\n"+BASE.replace("Тест","ТестДва")).replace("Б = 2","Б = 5"),"ИзменениеИКонтроль");
             String prior=render(BASE,BASE.replace("А = 1","А = 11"),"ИзменениеИКонтроль").get(0).code().replace(TASK,"AFLT-1");
-            String combined=TaskUpdate.prepare(key,prior,TASK,pair).preview();
+            var initialPair=TaskUpdate.prepare(key,prior,TASK,pair);
+            String combined=initialPair.preview();
+            initialPair.remember();
+            String withManual=combined.replace("Б = 5;","Б = 8;").replaceFirst("Б = 8;","Б = 5;");
+            var one=TaskUpdate.prepare(key,withManual,TASK,a,null,false,true);
+            check(one.preview().contains("Б = 4;") && one.preview().contains("Б = 8;") && one.preview().contains("А = 11;"));
+            check(ControlledMerge.outsideSelected(withManual,List.of("Тест")).equals(
+                    ControlledMerge.outsideSelected(one.preview(),List.of("Тест"))));
+            reject(()->TaskUpdate.prepare(key,withManual,TASK,render(BASE,BASE.replace("Б = 2","Б = 3"),"Вместо"),null,false,true));
+            initialPair.undo();
             check(combined.contains("А = 11;") && combined.contains("Казна_ТестДва") && combined.contains("AFLT-1"));
             check(!BslChecks.outside("Перем А;\n"+BASE).equals(BslChecks.outside(BASE)));
             check(BslMethodAnalyzer.compareLexically(BASE,BASE.replace("КонецПроцедуры"," Лог(Б);\nКонецПроцедуры"))
