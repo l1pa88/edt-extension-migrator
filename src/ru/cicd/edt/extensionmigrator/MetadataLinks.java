@@ -10,7 +10,8 @@ import static ru.cicd.edt.extensionmigrator.StructureTransfer.*;
 record MetadataLinks(Map<String,UUID> references,List<Binding> bindings) {
     static final MetadataLinks EMPTY=new MetadataLinks(Map.of(),List.of());
     private static final String ID="[\\p{L}_][\\p{L}\\p{N}_]*";
-    record Binding(String path,String ownerPath,UUID owner,String objectType,String type,UUID adopted) {}
+    record Binding(String path,String ownerPath,UUID owner,String objectType,String type,UUID adopted,
+            UUID section,String table,String primaryXml) {}
     interface Files { String read(String relative) throws Exception; }
 
     static boolean reference(String type) {
@@ -30,17 +31,51 @@ record MetadataLinks(Map<String,UUID> references,List<Binding> bindings) {
         return matches.isEmpty()?null:matches.get(0);
     }
 
+    static Set<String> types(Element attribute) throws IOException {
+        var nodes=attribute.getElementsByTagName("types");
+        var result=new TreeSet<String>();
+        for(int i=0;i<nodes.getLength();i++) {
+            String type=nodes.item(i).getTextContent();
+            if ((!reference(type) && !Set.of("Boolean","String","Number","Date").contains(type))
+                    || !result.add(type)) throw new IOException("Недопустимый или повторный тип: "+type);
+        }
+        if (result.isEmpty()) throw new IOException("Не задан тип "+child(attribute,"name"));
+        for (String primitive:List.of("String","Number","Date")) {
+            if (!result.contains(primitive)) continue;
+            String tag=primitive.toLowerCase(Locale.ROOT)+"Qualifiers";
+            if (attribute.getElementsByTagName(tag).getLength()!=1)
+                throw new IOException("Не определены параметры типа "+primitive+" у "+child(attribute,"name")+".");
+        }
+        if (result.size()>1 && result.contains("String")) {
+            Element qualifiers=(Element)attribute.getElementsByTagName("stringQualifiers").item(0);
+            if (!child(qualifiers,"length").matches("[1-9][0-9]*"))
+                throw new IOException("Для строки в составном типе задайте ограниченную длину: "+child(attribute,"name"));
+        }
+        return result;
+    }
+
     private static String type(Element attribute) throws IOException {
-        var types=attribute.getElementsByTagName("types");
-        if (types.getLength()!=1) throw new IOException("Ожидался один тип у "+child(attribute,"name"));
-        return types.item(0).getTextContent();
+        return String.join(", ",types(attribute));
+    }
+
+    private static Element table(Element form,String key,String expected,boolean required) throws IOException {
+        Element parent=index(form,false).get(key);
+        if (parent==null || !"form:Table".equals(parent.getAttribute("xsi:type")))
+            throw new IOException("В форме отсутствует таблица "+expected);
+        var paths=children(parent).stream().filter(e->"dataPath".equals(e.getNodeName())).toList();
+        if (paths.size()>1 || paths.isEmpty() && required || !paths.isEmpty()
+                && !expected.equals(child(paths.get(0),"segments")))
+            throw new IOException("Проверьте путь таблицы "+expected);
+        return parent;
     }
 
     private static String primary(Element form,String name) throws IOException {
         Element attr=named(form,"attributes",name);
         if (attr==null || !"true".equals(child(attr,"main")))
             throw new IOException("Заимствуйте основной реквизит формы «"+name+"» в редакторе EDT.");
-        return type(attr);
+        var values=attr.getElementsByTagName("types");
+        if (values.getLength()!=1) throw new IOException("Неоднозначный основной реквизит "+name);
+        return values.item(0).getTextContent();
     }
 
     private static UUID identity(Element root,String kind,String name,boolean borrowed) throws IOException {
@@ -52,14 +87,28 @@ record MetadataLinks(Map<String,UUID> references,List<Binding> bindings) {
 
     static MetadataLinks resolve(List<Addition> additions,String relative,Files source,Files release) throws Exception {
         Set<String> types=new LinkedHashSet<>(), paths=new LinkedHashSet<>();
+        Map<String,String> tables=new HashMap<>();
         for (Addition addition:additions) {
+            boolean column="form:Table".equals(addition.parentType());
+            if (column && !addition.handlers().isEmpty())
+                throw new IOException("Обработчики колонок согласуйте в EDT.");
+            boolean linked=false;
             for (Element e:all(parse(addition.xml()))) {
                 if ("types".equals(e.getNodeName()) && reference(e.getTextContent())) types.add(e.getTextContent());
                 if (addition.form() && "dataPath".equals(e.getNodeName())) {
                     String value=child(e,"segments");
+                    if (column) {
+                        if (linked || !value.matches(ID+"\\."+ID+"\\."+ID))
+                            throw new IOException("Для колонки нужен путь Объект.ТабличнаяЧасть.Реквизит.");
+                        linked=true;
+                        if (tables.put(value,addition.parent())!=null)
+                            throw new IOException("Повторная привязка колонки "+value);
+                    } else if (value.chars().filter(c->c=='.').count()>1)
+                        throw new IOException("Для пути "+value+" нужна колонка таблицы.");
                     if (value.contains(".")) paths.add(value);
                 }
             }
+            if (column && !linked) throw new IOException("Колонка без привязки данных.");
         }
         if (types.isEmpty() && paths.isEmpty()) return EMPTY;
         if (source==null || release==null) throw new IOException("Для проверки связей нужны основная конфигурация и релиз.");
@@ -79,21 +128,35 @@ record MetadataLinks(Map<String,UUID> references,List<Binding> bindings) {
                 throw new IOException("В релизе отсутствует исходная форма "+formName+" или изменился её UUID.");
             Element original=parse(source.read(relative)), current=parse(release.read(relative));
             for (String value:paths) {
-                if (!value.matches(ID+"\\."+ID)) throw new IOException("Сложный путь требует проверки в EDT: "+value);
+                if (!tables.containsKey(value) && !value.matches(ID+"\\."+ID)) throw new IOException("Сложный путь требует проверки в EDT: "+value);
                 String[] parts=value.split("\\.");
                 String objectType=kind+"Object."+name;
                 if (!objectType.equals(primary(original,parts[0])) || !objectType.equals(primary(current,parts[0])))
                     throw new IOException("Другой тип основного реквизита: "+value);
-                Element attr=named(from,"attributes",parts[1]), prior=named(to,"attributes",parts[1]);
+                Element sourceParent=from, targetParent=to;
+                UUID section=null;
+                if (parts.length==3) {
+                    String tablePath=parts[0]+"."+parts[1];
+                    table(original,tables.get(value),tablePath,true);
+                    table(current,tables.get(value),tablePath,true);
+                    sourceParent=named(from,"tabularSections",parts[1]);
+                    targetParent=named(to,"tabularSections",parts[1]);
+                    if (sourceParent==null || targetParent==null || !sourceParent.getAttribute("uuid").equals(targetParent.getAttribute("uuid")))
+                        throw new IOException("Табличная часть отсутствует или изменилась в релизе: "+parts[1]);
+                    section=UUID.fromString(targetParent.getAttribute("uuid"));
+                }
+                String column=parts[parts.length-1];
+                Element attr=named(sourceParent,"attributes",column), prior=named(targetParent,"attributes",column);
                 if (attr==null) throw new IOException("Нет реквизита источника "+value);
                 String type=type(attr);
                 if (prior!=null && (!type.equals(type(prior)) || !attr.getAttribute("uuid").equals(prior.getAttribute("uuid"))))
                     throw new IOException("В релизе отличается реквизит "+value);
-                if (reference(type)) types.add(type);
-                else if (!Set.of("Boolean","String","Number","Date").contains(type))
-                    throw new IOException("Неподдерживаемый тип реквизита "+value);
+                types.addAll(types(attr).stream().filter(MetadataLinks::reference).toList());
+                Element main=named(current,"attributes",parts[0]);
+                if (!child(main,"id").equals(child(named(original,"attributes",parts[0]),"id")))
+                    throw new IOException("Изменился идентификатор основного реквизита формы.");
                 bindings.add(new Binding(value,ownerPath,owner,objectType,type,
-                        prior==null?null:UUID.fromString(prior.getAttribute("uuid"))));
+                        prior==null?null:UUID.fromString(prior.getAttribute("uuid")),section,tables.get(value),serialize(main)));
             }
         }
         Map<String,UUID> refs=new LinkedHashMap<>();
@@ -141,7 +204,17 @@ record MetadataLinks(Map<String,UUID> references,List<Binding> bindings) {
             if (!b.objectType.equals(primary(root,parts[0])) || !b.objectType.equals(primary(base,parts[0]))
                     || !child(named(root,"attributes",parts[0]),"id").equals(child(named(base,"attributes",parts[0]),"id")))
                 throw new IOException("Проверьте основной реквизит формы "+parts[0]);
-            Element attr=named(metadata,"attributes",parts[1]);
+            Element container=metadata;
+            if (b.section!=null) {
+                String expected=parts[0]+"."+parts[1];
+                table(root,b.table,expected,false);
+                table(base,b.table,expected,false);
+                container=named(metadata,"tabularSections",parts[1]);
+                if (container==null || !"Adopted".equals(child(container,"objectBelonging"))
+                        || !b.section.toString().equals(container.getAttribute("extendedConfigurationObject")))
+                    throw new IOException("Заимствуйте табличную часть "+parts[1]+" в EDT.");
+            }
+            Element attr=named(container,"attributes",parts[parts.length-1]);
             if (attr==null || !b.type.equals(type(attr)) || (b.adopted==null
                     ? attr.hasAttribute("extendedConfigurationObject") || "Adopted".equals(child(attr,"objectBelonging"))
                     : !"Adopted".equals(child(attr,"objectBelonging")) || !b.adopted.toString().equals(attr.getAttribute("extendedConfigurationObject"))))

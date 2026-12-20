@@ -67,7 +67,8 @@ final class StructureTransfer {
         String tag=e.getNodeName();
         boolean root=parent.getParentNode() instanceof Document;
         if(form) return root && Set.of("attributes","formCommands").contains(tag) || tag.equals("items") &&
-                (root || parent.getNodeName().equals("autoCommandBar") || parent.getAttribute("xsi:type").equals("form:FormGroup"));
+                (root || parent.getNodeName().equals("autoCommandBar") || parent.getAttribute("xsi:type").equals("form:FormGroup")
+                        || parent.getAttribute("xsi:type").equals("form:Table") && "form:FormField".equals(e.getAttribute("xsi:type")));
         if(root) return Set.of("Document","Catalog","Report","DataProcessor").contains(parent.getLocalName())
                 && Set.of("attributes","tabularSections").contains(tag);
         return parent.getNodeName().equals("tabularSections") && tag.equals("attributes");
@@ -82,9 +83,7 @@ final class StructureTransfer {
             UUID.fromString(node.getAttribute("uuid"));
         } else if (!child(node,"id").matches("[0-9]+")) throw new IOException("Нет ID элемента "+name);
         if (node.getNodeName().equals("attributes")) {
-            NodeList types=node.getElementsByTagName("types");
-            if (types.getLength()!=1 || !MetadataLinks.reference(types.item(0).getTextContent()) && !Set.of("Boolean","String","Number","Date").contains(types.item(0).getTextContent()))
-                throw new IOException("Проверьте неподдерживаемый или составной тип реквизита "+name+" в EDT.");
+            MetadataLinks.types(node);
         }
         if (node.getNodeName().equals("items") && !Set.of("form:FormField","form:FormGroup","form:Decoration","form:Button")
                 .contains(node.getAttribute("xsi:type"))) throw new IOException("Неподдерживаемый тип элемента "+name);
@@ -153,7 +152,7 @@ final class StructureTransfer {
         return List.copyOf(result);
     }
 
-    private static String serialize(Element node) throws Exception {
+    static String serialize(Element node) throws Exception {
         StringWriter out=new StringWriter();
         Transformer transformer=TransformerFactory.newInstance().newTransformer();
         transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION,"yes");
@@ -261,20 +260,24 @@ final class StructureTransfer {
             }
             assignIds(root,fragment,change.form);
             Element before=anchor(parent,change);
-            int at=offset(xml,root,parent,before);
-            String prefix=xml.substring(xml.lastIndexOf('\n',at-1)+1,at);
-            if (!prefix.isBlank()) prefix="";
-            String indent=prefix+(before==null ? "  " : "");
-            String newline=xml.contains("\r\n") ? "\r\n" : "\n";
-            String insert=serialize(fragment).replace("\r\n","\n").replace("\n",newline+indent);
-            String candidate=xml.substring(0,at)+(before==null?"  ":"")+insert+newline+prefix+xml.substring(at);
-            parent.insertBefore(root.getOwnerDocument().importNode(fragment,true),before);
-            Element saved=parse(candidate);
-            normalize(root);
-            normalize(saved);
-            if (!root.isEqualNode(saved)) throw new IOException("При добавлении "+change.name+" изменились посторонние данные.");
-            xml=candidate;
+            xml=insert(xml,root,parent,before,fragment);
         }
         return xml;
+    }
+
+    static String insert(String xml,Element root,Element parent,Element before,Element fragment) throws Exception {
+        int at=offset(xml,root,parent,before);
+        String prefix=xml.substring(xml.lastIndexOf('\n',at-1)+1,at);
+        if (!prefix.isBlank()) prefix="";
+        String indent=prefix+(before==null ? "  " : "");
+        String newline=xml.contains("\r\n") ? "\r\n" : "\n";
+        String insert=serialize(fragment).replace("\r\n","\n").replace("\n",newline+indent);
+        String candidate=xml.substring(0,at)+(before==null?"  ":"")+insert+newline+prefix+xml.substring(at);
+        parent.insertBefore(root.getOwnerDocument().importNode(fragment,true),before);
+        Element saved=parse(candidate);
+        normalize(root);
+        normalize(saved);
+        if (!root.isEqualNode(saved)) throw new IOException("При добавлении "+child(fragment,"name")+" изменились посторонние данные.");
+        return candidate;
     }
 }

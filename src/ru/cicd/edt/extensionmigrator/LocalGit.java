@@ -135,7 +135,7 @@ final class LocalGit {
                 check(monitor);
                 String path=entry.getChangeType()==DiffEntry.ChangeType.DELETE ? entry.getOldPath() : entry.getNewPath();
                 String patch="Этот тип файла требует ручной проверки.";
-                if (path.endsWith(".bsl") || path.endsWith(".mdo") || path.endsWith(".form")) {
+                if (path.endsWith(".bsl") || path.endsWith(".mdo") || path.endsWith(".form") || RightsReview.role(path)) {
                     out.reset();
                     format.format(entry);
                     patch=out.toString(StandardCharsets.UTF_8);
@@ -149,10 +149,17 @@ final class LocalGit {
 
     static String read(Path root, String commit, String path, IProgressMonitor monitor)
             throws IOException, InterruptedException {
+        String result=readOptional(root,commit,path,monitor);
+        if (result==null) throw new IOException("В выбранной версии отсутствует "+path);
+        return result;
+    }
+
+    static String readOptional(Path root, String commit, String path, IProgressMonitor monitor)
+            throws IOException, InterruptedException {
         check(monitor);
         try (Repository repo=open(root); RevWalk walk=new RevWalk(repo);
                 TreeWalk file=TreeWalk.forPath(repo,path,walk.parseCommit(ObjectId.fromString(commit)).getTree())) {
-            if (file==null) throw new IOException("В выбранной версии отсутствует "+path);
+            if (file==null) return null;
             return new String(repo.open(file.getObjectId(0),Constants.OBJ_BLOB).getBytes(),StandardCharsets.UTF_8);
         }
     }
