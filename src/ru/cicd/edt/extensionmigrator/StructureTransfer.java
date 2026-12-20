@@ -83,8 +83,8 @@ final class StructureTransfer {
         } else if (!child(node,"id").matches("[0-9]+")) throw new IOException("Нет ID элемента "+name);
         if (node.getNodeName().equals("attributes")) {
             NodeList types=node.getElementsByTagName("types");
-            if (types.getLength()!=1 || !Set.of("Boolean","String","Number","Date").contains(types.item(0).getTextContent()))
-                throw new IOException("Проверьте ссылочный или составной тип реквизита "+name+" в EDT.");
+            if (types.getLength()!=1 || !MetadataLinks.reference(types.item(0).getTextContent()) && !Set.of("Boolean","String","Number","Date").contains(types.item(0).getTextContent()))
+                throw new IOException("Проверьте неподдерживаемый или составной тип реквизита "+name+" в EDT.");
         }
         if (node.getNodeName().equals("items") && !Set.of("form:FormField","form:FormGroup","form:Decoration","form:Button")
                 .contains(node.getAttribute("xsi:type"))) throw new IOException("Неподдерживаемый тип элемента "+name);
@@ -201,8 +201,9 @@ final class StructureTransfer {
         }
     }
 
-    private static void checkBindings(Element root,Element fragment,List<Addition> changes) throws IOException {
+    private static void checkBindings(Element root,Element fragment,List<Addition> changes,Set<String> bindings) throws IOException {
         Set<String> available=new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        available.addAll(bindings);
         for(Element e:children(root)) if (e.getNodeName().equals("attributes")) available.add(child(e,"name"));
         for(Addition a:changes) if (a.tag.equals("attributes")) available.add(a.name);
         for(Element e:all(fragment)) {
@@ -244,7 +245,7 @@ final class StructureTransfer {
         throw new IOException("Не найдено место для добавления элемента.");
     }
 
-    static String apply(List<Addition> changes,String xml,String module,String prefixName) throws Exception {
+    static String apply(List<Addition> changes,String xml,String module,String prefixName,Set<String> bindings) throws Exception {
         for(Addition change:changes) {
             Element root=parse(xml);
             Element parent=index(root,true).get(change.parent);
@@ -255,7 +256,7 @@ final class StructureTransfer {
                 throw new IOException("Не подтверждено заимствование "+change.parent);
             Element fragment=parse(change.xml);
             if (change.form) {
-                checkBindings(root,fragment,changes);
+                checkBindings(root,fragment,changes,bindings);
                 FormBindings.bind(root,fragment,changes,module,prefixName);
             }
             assignIds(root,fragment,change.form);

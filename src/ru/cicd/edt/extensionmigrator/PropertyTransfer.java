@@ -9,14 +9,16 @@ import org.xml.sax.InputSource;
 /** Apply only reviewed property edits and separately verified structural additions. */
 final class PropertyTransfer {
     record Edit(String key, String oldValue, String value) {}
-    record Plan(List<Edit> edits, List<StructureTransfer.Addition> additions, String reason) {
-        Plan(List<Edit> edits,String reason) { this(edits,List.of(),reason); }
+    record Plan(List<Edit> edits, List<StructureTransfer.Addition> additions, String reason,MetadataLinks links,String relative) {
+        Plan(List<Edit> edits,String reason) { this(edits,List.of(),reason,MetadataLinks.EMPTY,""); }
         boolean available() { return reason.isBlank() && (!edits.isEmpty() || !additions.isEmpty()); }
         List<String> handlers() {
             return additions.stream().flatMap(a->a.handlers().stream()).distinct().toList();
         }
         String description(String prefix) {
             String result=description();
+            for(String type:links.references().keySet()) result+="\nТребуется заимствование: "+type;
+            for(var binding:links.bindings()) result+="\nПуть данных: "+binding.path()+" ("+binding.type()+")";
             for (String name:handlers()) result+="\nОбработчик формы: "+name+" → "+FormBindings.target(name,prefix);
             if (additions.stream().allMatch(StructureTransfer.Addition::form)) return result;
             if (prefix.isBlank()) return result+"\nНе удалось определить префикс расширения. Проверьте имена вручную.";
@@ -68,19 +70,24 @@ final class PropertyTransfer {
     }
 
     static Plan plan(String base,String feature,String target,boolean form) {
+        return plan(base,feature,target,form,"",null,null);
+    }
+
+    static Plan plan(String base,String feature,String target,boolean form,String relative,
+            MetadataLinks.Files source,MetadataLinks.Files release) {
         try {
             Element a=parse(base), b=parse(feature), c=parse(target);
             StructureTransfer.normalize(a);
             StructureTransfer.normalize(b);
             StructureTransfer.normalize(c);
             var additions=StructureTransfer.extract(a,b,c,form);
-            Map<String,Element> old=index(a,false), next=index(b,false), release=index(c,false);
+            Map<String,Element> old=index(a,false), next=index(b,false), releaseNodes=index(c,false);
             List<Edit> edits=new ArrayList<>();
             for (var item: old.entrySet()) {
                 String key=item.getKey();
                 if (!(key.endsWith("/synonym[key=ru]/value") || form && (key.endsWith("/title[key=ru]/value")
                         || key.endsWith("/visible") || key.endsWith("/enabled") || key.endsWith("/readOnly")))) continue;
-                Element x=item.getValue(), y=next.get(key), z=release.get(key);
+                Element x=item.getValue(), y=next.get(key), z=releaseNodes.get(key);
                 if (x==null || y==null || z==null || x.isEqualNode(y)) continue;
                 if (x.getChildNodes().getLength()!=1 || x.getFirstChild().getNodeType()!=Node.TEXT_NODE) continue;
                 String from=x.getTextContent(), to=y.getTextContent();
@@ -89,8 +96,13 @@ final class PropertyTransfer {
                 x.setTextContent(to);
             }
             if (!a.isEqualNode(b)) return new Plan(List.of(),"Изменены структура, связи или неподдерживаемые свойства. Перенесите файл через редактор EDT.");
-            return new Plan(List.copyOf(edits),additions,edits.isEmpty() && additions.isEmpty() ? "Свойства уже учтены в релизе." : "");
-        } catch(Exception ex) { return new Plan(List.of(),"Невозможно сопоставить XML. " + ex.getMessage()); }
+            return new Plan(List.copyOf(edits),additions,edits.isEmpty() && additions.isEmpty() ? "Свойства уже учтены в релизе." : "",
+                    MetadataLinks.resolve(additions,relative,source,release),relative);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return new Plan(List.of(),"Проверка связей отменена.");
+        } catch (IOException ex) { return new Plan(List.of(),ex.getMessage()); }
+        catch(Exception ex) { return new Plan(List.of(),"Невозможно сопоставить XML. " + ex.getMessage()); }
     }
 
     static String apply(Plan plan,String xml) throws Exception {
@@ -98,6 +110,10 @@ final class PropertyTransfer {
     }
 
     static String apply(Plan plan,String xml,String module,String prefix) throws Exception {
+        return apply(plan,xml,module,prefix,null);
+    }
+
+    static String apply(Plan plan,String xml,String module,String prefix,MetadataLinks.Files extension) throws Exception {
         if (!plan.available()) throw new IOException(plan.reason);
         Element root=parse(xml);
         var values=index(root,true);
@@ -133,7 +149,7 @@ final class PropertyTransfer {
             result=result.substring(0,offset)+replacement+result.substring(offset+needle.length());
         }
         if (!root.isEqualNode(parse(result))) throw new IOException("Проверка результата XML не пройдена.");
-        return StructureTransfer.apply(plan.additions,result,module,prefix);
+        return StructureTransfer.apply(plan.additions,result,module,prefix,plan.links.verify(root,extension,plan.relative));
     }
     private static String escape(String text) {
         return text.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;");

@@ -5,7 +5,7 @@ import java.util.*;
 import static ru.cicd.edt.extensionmigrator.TransferTest.*;
 
 public class StructureTest {
-    private static final String ATTRIBUTE="""
+    static final String ATTRIBUTE="""
             <attributes uuid="dac5b686-f6bb-48ce-8c76-525676180bdf">
               <name>Расш_Проверка</name>
               <synonym><key>ru</key><value>Проверка</value></synonym>
