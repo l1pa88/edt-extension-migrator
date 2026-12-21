@@ -103,6 +103,21 @@ final class StructureTransfer {
         return children(parent).stream().anyMatch(e->e.getNodeName().equals(tag) && child(e,"name").equalsIgnoreCase(name));
     }
 
+    private static boolean parentTypeMatchesForRelease(Element parent,Element dest) {
+        return parent.getAttribute("xsi:type").equals(dest.getAttribute("xsi:type"));
+    }
+
+    private static List<String> sharedOrder(Element parent,Element other) {
+        var order=new ArrayList<String>();
+        var names=new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+        for(var e:children(other)) if("items".equals(e.getNodeName()))names.add(child(e,"name"));
+        for(var e:children(parent)) {
+            String name=child(e,"name");
+            if("items".equals(e.getNodeName()) && names.contains(name))order.add(name);
+        }
+        return order;
+    }
+
     static List<Addition> extract(Element base,Element feature,Element target,boolean form) throws Exception {
         Map<String,Element> before=index(base,false), changed=index(feature,false), release=index(target,false);
         List<Addition> result=new ArrayList<>();
@@ -110,10 +125,24 @@ final class StructureTransfer {
             String key=entry.getKey();
             Element parent=entry.getValue(), old=before.get(key), dest=release.get(key);
             if (parent==null || old==null || dest==null) continue;
+            boolean orderChecked=false;
             for (Element e:children(parent)) {
                 if (!allowed(parent,e,form)) continue;
                 String name=child(e,"name"), tag=e.getNodeName();
                 if (named(old,tag,name)) continue;
+                if(form && tag.equals("items") && !orderChecked) {
+                    if(!sharedOrder(parent,dest).equals(sharedOrder(dest,parent)))
+                        throw new IOException("Порядок элементов в релизе отличается. Сверьте положение «"+name+"» в EDT.");
+                    orderChecked=true;
+                }
+                var same=children(dest).stream().filter(n->tag.equals(n.getNodeName())
+                        && name.equalsIgnoreCase(child(n,"name"))).toList();
+                if(!same.isEmpty()) {
+                    if(same.size()!=1 || !same.get(0).isEqualNode(e) || !parentTypeMatchesForRelease(parent,dest))
+                        throw new IOException("Одноимённый элемент «"+name+"» в релизе отличается. Сверьте его свойства и идентификатор.");
+                    parent.removeChild(e);
+                    continue;
+                }
                 validate(e,form);
                 if (form) {
                     for (Element nested:all(e)) {
@@ -127,14 +156,13 @@ final class StructureTransfer {
                         }
                     }
                 }
-                if (named(dest,tag,name)) throw new IOException("В релизе уже есть одноимённый элемент "+name+". Сверьте его вручную.");
-                if (!parent.getAttribute("xsi:type").equals(dest.getAttribute("xsi:type")))
+                if (!parentTypeMatchesForRelease(parent,dest))
                     throw new IOException("В релизе изменился тип родителя "+key);
                 String anchor="";
                 for (Node n=e.getNextSibling();n!=null;n=n.getNextSibling()) {
                     if (!(n instanceof Element sibling)) continue;
                     String next=child(sibling,"name");
-                    if (sibling.getNodeName().equals(tag) && named(old,tag,next)) { anchor=next; break; }
+                    if (sibling.getNodeName().equals(tag) && (named(old,tag,next) || named(dest,tag,next))) { anchor=next; break; }
                 }
                 Element fragment=(Element)e.cloneNode(true);
                 // xsi:type values can reference prefixes not used as element names.

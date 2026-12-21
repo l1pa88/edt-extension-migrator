@@ -32,7 +32,12 @@ final class TransferWizard extends TitleAreaDialog {
     private Combo projects,extensions,branches,draftList,way;
     private Text search,info,confirmation,resultInfo,find;
     private Label matches;
-    private Tree tree;
+    private Label resultLabel;
+    private Tree tree,metadataTree;
+    private Button rawXml,resetDraft;
+    private Composite reviewBody;
+    private final StackLayout reviewStack=new StackLayout();
+    private SashForm codeSplit;
     private TreeEditor cell;
     private StyledText release,diff,result,planDiff;
     private Table outcomes;
@@ -592,21 +597,34 @@ final class TransferWizard extends TitleAreaDialog {
 
     private void reviewPage() {
         var page=pages[2];
-        var bar=area(page,4);bar.setLayoutData(across());
+        var bar=area(page,5);bar.setLayoutData(across());
         button(bar,"← Файл",()->selectDraft(draftList.getSelectionIndex()-1));
         draftList=combo(bar);
         button(bar,"Файл →",()->selectDraft(draftList.getSelectionIndex()+1));
         showCurrent=new Button(bar,SWT.CHECK);showCurrent.setText("Слева текущий модуль расширения");
         reviewInfo=label(page,"");
-        var split=new SashForm(page,SWT.HORIZONTAL);split.setLayoutData(fill());
+        rawXml=new Button(bar,SWT.CHECK);rawXml.setText("Показать XML");
+        rawXml.addListener(SWT.Selection,e->reviewMode());
+        reviewBody=new Composite(page,SWT.NONE);reviewBody.setLayoutData(fill());reviewBody.setLayout(reviewStack);
+        metadataTree=new Tree(reviewBody,SWT.BORDER|SWT.FULL_SELECTION|SWT.V_SCROLL|SWT.H_SCROLL);
+        metadataTree.setHeaderVisible(true);metadataTree.setLinesVisible(true);
+        for(var name:List.of("Элемент или свойство","В релизе","В расширении сейчас","План переноса")) {
+            var column=new TreeColumn(metadataTree,SWT.LEFT);column.setText(name);
+        }
+        metadataTree.addListener(SWT.Resize,e->{
+            int w=Math.max(840,metadataTree.getClientArea().width-6);
+            int i=0;
+            for(int weight:new int[]{38,16,20,26})metadataTree.getColumn(i++).setWidth(w*weight/100);
+        });
+        var split=new SashForm(reviewBody,SWT.HORIZONTAL);codeSplit=split;
         var a=area(split,1);var left=label(a,"Основная конфигурация релиза");release=code(a,false);
         var b=area(split,1);label(b,"Изменения задачи");diff=code(b,true);
-        var c=area(split,1);label(c,"Результат в расширении");result=code(c,false);
+        var c=area(split,1);resultLabel=label(c,"Результат в расширении");result=code(c,false);
         split.setWeights(31,34,35);
         var actions=area(page,4);actions.setLayoutData(across());
         repeat=button(actions,"Согласовать пересечения…",this::resolveRepeat);
         confirm=button(actions,"Согласовать и продолжить →",this::approve);
-        button(actions,"Восстановить черновик",()->{
+        resetDraft=button(actions,"Восстановить черновик",()->{
             if(active!=null && active.history!=null && MessageDialog.openQuestion(getShell(),"Черновик","Сбросить правки текущего черновика?")) {
                 if(active.overlap!=null) {
                     active.resolved=false;active.answers=Collections.nCopies(active.overlap.blocks().size(),null);
@@ -664,7 +682,7 @@ final class TransferWizard extends TitleAreaDialog {
         draftList.select(index);
         if(active!=null) {
             reviewInfo.setText(!active.problem.isBlank()?"⚠ "+active.problem:
-                    !active.conflict.isBlank()?"⚠ "+active.conflict:active.shared?"Общая вставка нескольких задач. Проверьте порядок выполнения перед согласованием.":active.history==null?"Согласуйте изменения метаданных. XML будет проверен перед записью."
+                    !active.conflict.isBlank()?"⚠ "+active.conflict:active.shared?"Общая вставка нескольких задач. Проверьте порядок выполнения перед согласованием.":active.history==null?"Согласуйте изменения метаданных. Связи и обработчики будут проверены перед записью."
                     :"Согласовано "+session.drafts.stream().filter(d->d.reviewed).count()+" из "+session.drafts.size()
                     +"  ·  "+String.join(", ",active.selection.stream().map(Item::label).toList()));
             repeat.setEnabled(active.overlap!=null);
@@ -672,11 +690,38 @@ final class TransferWizard extends TitleAreaDialog {
         }
         pages[2].layout(true,true);
     }
+    private void reviewMode() {
+        boolean xml=active!=null && !active.metadata.isEmpty();
+        boolean structured=xml && !rawXml.getSelection();
+        reviewStack.topControl=structured?metadataTree:codeSplit;
+        resultLabel.setText(xml?"Описание операций":"Результат в расширении");
+        rawXml.setEnabled(xml);
+        showCurrent.setEnabled(!structured);
+        resetDraft.setEnabled(active!=null && active.history!=null && active.problem.isBlank());
+        reviewBody.layout(true,true);
+        setMessage(xml?"Сверьте состав и привязки. В плане показаны изменения до назначения идентификаторов EDT.":
+                "Сверьте каждый файл. Код разрешено редактировать внутри парных маркеров задачи.");
+    }
+
+    private void metadataRow(TreeItem parent,MetadataReview.Row row) {
+        var item=parent==null?new TreeItem(metadataTree,SWT.NONE):new TreeItem(parent,SWT.NONE);
+        item.setText(new String[]{row.name(),row.release(),row.extension(),row.planned()});
+        if(!row.planned().isBlank())item.setFont(3,JFaceResources.getFontRegistry().getBold(JFaceResources.DEFAULT_FONT));
+        for(var nested:row.children())metadataRow(item,nested);
+        item.setExpanded(true);
+    }
+
     private void selectDraft(int index) {
         if(index<0 || index>=session.drafts.size())return;
         setErrorMessage(null);loading=true;
         try {
             active=session.drafts.get(index);reviewLabels();
+            metadataTree.setRedraw(false);
+            try {
+                metadataTree.removeAll();
+                for(var row:active.metadata)metadataRow(null,row);
+            } finally {metadataTree.setRedraw(true);}
+            rawXml.setSelection(false);reviewMode();
             leftText();diff.setText(TransferPlan.diff(active.change.diff()));
             result.setEditable(active.history!=null && active.problem.isBlank() && (active.overlap==null || active.resolved));
             result.setText(active.problem.isBlank()?active.result:active.problem

@@ -22,6 +22,7 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         final List<Item> selection;
         final String key;
         String original="",release="",result="",problem="",conflict="",hash;
+        List<MetadataReview.Row> metadata=List.of();
         TaskUpdate.Draft history;
         LocalGit.Conflicts overlap;
         List<String> answers=List.of();
@@ -165,7 +166,9 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         d.original=contents(dest);
         d.release=LocalGit.read(gitRoot,targetCommit,c.path(),monitor);
         if (c.properties()!=null) {
+            d.metadata=MetadataReview.build(c.properties(),d.original,handlerPrefix);
             d.result=c.properties().description(handlerPrefix);
+            if(!d.original.isBlank()) MetadataReview.verifyTarget(c.properties(),d.original);
             if (!c.properties().links().bindings().isEmpty())
                 d.result+="\nПри необходимости основной реквизит будет заимствован в Form.form и BaseForm/Form.form.";
             return;
@@ -261,6 +264,32 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         events.add(new Event("Ветка",extensionBranch,existing?"Открыта":"Создана от "+target.ref(),null));
     }
 
+    private void verifyMetadata(IProgressMonitor monitor) throws Exception {
+        Map<String,String> proposed=new HashMap<>();
+        MetadataLinks.Files files=path->{
+            if(proposed.containsKey(path))return proposed.get(path);
+            if(!path.startsWith("src/") || path.contains("..") || path.contains("\\"))
+                throw new IOException("Недопустимый путь зависимости "+path);
+            var file=extensionProject.getFile(path);
+            if(!file.exists() || file.isLinked(IResource.CHECK_ANCESTORS) || !file.isSynchronized(IResource.DEPTH_ZERO))
+                throw new IOException("Проверьте доступность и синхронизацию "+path+" в EDT.");
+            return contents(file);
+        };
+        for(var draft:drafts) {
+            if(monitor.isCanceled())throw new InterruptedException();
+            String path=draft.change.path().substring(prefix.length());
+            var plan=draft.change.properties();
+            if(plan==null) {proposed.put(path,draft.result);continue;}
+            monitor.subTask("Проверка структуры и связей · "+draft.title());
+            try {
+                var preview=MetadataReview.project(plan,path,files,handlerPrefix);
+                proposed.put(path,preview.form());
+                if(preview.paired())proposed.put(preview.snapshotPath(),preview.snapshot());
+            } catch(InterruptedException ex) {throw ex;}
+            catch(Exception ex) {throw new IOException(draft.title()+" — "+ex.getMessage(),ex);}
+        }
+    }
+
     void apply(IProgressMonitor monitor) {
         monitor.beginTask("Применение плана",IProgressMonitor.UNKNOWN);
         String stage="Предварительная проверка";
@@ -271,6 +300,7 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
                 validate(draft);
                 if(!draft.hash.equals(fileHash(file(draft.change)))) throw new IOException("Изменился файл "+draft.title());
             }
+            if(missing.isEmpty())verifyMetadata(monitor);
             openBranch(monitor);
             Set<String> before=errors();
             if(!missing.isEmpty()) {
@@ -285,6 +315,8 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
                     if(!report.isBlank()) throw new IOException(report);
                 } finally {undo.adopted(baseline);}
                 for(Change c:missing) events.add(new Event("Заимствовано",String.join(" / ",TransferPlan.parents(c.path())),c.kind(),null));
+                stage="Проверка структуры после заимствования";
+                verifyMetadata(monitor);
             }
             var actual=new LinkedHashMap<String,Change>();
             for(var c:enrichWithModels(baseProject,extensionProject,prefix.isEmpty()?"":prefix.substring(0,prefix.length()-1),

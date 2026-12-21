@@ -1162,6 +1162,8 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                             relative->LocalGit.read(root,methodBase,projectDir+relative,monitor));
                     if (monitor.isCanceled() || Thread.currentThread().isInterrupted())
                         throw new InterruptedException("Анализ связей отменён.");
+                    included=properties.included();
+                    if(included)methodAnalysis=properties.reason();
                     for (String ref:properties.links().references().keySet())
                         requiredObjects.put(projectDir+MetadataLinks.path(ref),ref);
                 } catch (IOException ex) {

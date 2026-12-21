@@ -76,6 +76,18 @@ public class WizardSmokeTest {
             editor.setText("Ручная правка");
             invoke(wizard,"show",1);invoke(wizard,"show",2);
             check(draft.result.equals("Ручная правка") && editor.getText().equals(draft.result));
+            var meta=new TransferSession.Draft(c,session.plan.selected(c.path()));
+            meta.metadata=List.of(new MetadataReview.Row("Реквизит","Нет","Нет","Добавить"));
+            session.drafts=List.of(meta,draft);
+            invoke(wizard,"selectDraft",0);
+            Tree comparison=(Tree)field(wizard,"metadataTree");
+            check(comparison.getColumnCount()==4 && comparison.getItem(0).getText(3).equals("Добавить"));
+            var raw=(Button)field(wizard,"rawXml");
+            check(raw.getEnabled() && !editor.getEditable());
+            raw.setSelection(true);raw.notifyListeners(org.eclipse.swt.SWT.Selection,new Event());
+            invoke(wizard,"selectDraft",1);
+            check(!raw.getEnabled() && editor.getEditable() && editor.getText().equals("Ручная правка"));
+            session.drafts=List.of(draft);
             draft.reviewed=true;invoke(wizard,"application");
             session.events.add(new TransferSession.Event("Пропущено","Первая","Не выбрано",null));
             invoke(wizard,"report");

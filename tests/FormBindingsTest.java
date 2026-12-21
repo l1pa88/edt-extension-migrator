@@ -72,6 +72,11 @@ public class FormBindingsTest {
         if (!plan.available()) throw new AssertionError(plan.reason());
         check(plan.handlers().equals(List.of("Проверить")));
         String xml=PropertyTransfer.apply(plan,base,CODE,"Расш_");
+        String path="src/Documents/Заявка/Forms/Форма/Form.form";
+        var view=MetadataReview.build(plan,base,"Расш_");
+        check(view.toString().contains("Команда кнопки") && view.toString().contains("Расш_Проверить"));
+        check(MetadataReview.project(plan,path,p->p.equals(path)?base:CODE,"Расш_").form().equals(xml));
+        reject(()->MetadataReview.project(plan,path,p->p.equals(path)?base:"","Расш_"));
         check(xml.contains("<name>Расш_Проверить</name>") && xml.contains("Form.Command.Проверить"));
         for(String invalid:List.of("",CODE+CODE,"#Если Сервер Тогда\n"+CODE+"#КонецЕсли","&Перед(\"Тест\")\n"+CODE,CODE.replace("Клиенте","Сервере"),
                 CODE.replace("Команда","Команда, Другой"),CODE.replace("Команда",""),CODE.replace("Процедура","Функция")))

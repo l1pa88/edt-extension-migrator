@@ -118,6 +118,7 @@ final class TransferPlan {
             return "Задача и релиз меняют одни и те же строки. Нажмите «Разрешить пересечения…». Выберите вариант для каждого участка и пересчитайте план.";
         if (analysis.startsWith("AST-анализ BSL недоступен"))
             return analysis+"\nПроверьте синтаксис модуля и условия компиляции в EDT. После исправления обновите список на первом шаге и повторите анализ.";
+        if(c.properties()!=null && !c.properties().reason().isBlank())return c.properties().reason();
         if (c.path().contains("/Roles/")) return "Права автоматически не меняются. Сверьте изменения роли с правами релиза в EDT.";
         if (c.modelUuid()==null || !(isAdoptableMissing(c)||c.modelState().contains("найден в расширении:")))
             return "EDT не подтвердила доступность объекта. Проверьте проект расширения и заимствование объекта в EDT. Вернитесь на первый шаг и обновите список.";

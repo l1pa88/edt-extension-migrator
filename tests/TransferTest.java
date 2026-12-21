@@ -70,6 +70,15 @@ public class TransferTest {
             String changed=actual.replaceFirst("<visible>true</visible>", "<visible>false</visible>");
             check(!changed.equals(actual));
             check(PropertyTransfer.apply(PropertyTransfer.plan(actual,changed,actual,true),actual).equals(changed));
+            if(actual.contains("<toolTip>") && actual.contains("<showTitle>true</showTitle>")) {
+                String projected=actual.replaceFirst("(<toolTip>\\s*<key>ru</key>\\s*<value>)[^<]+","$1Проверка подсказки")
+                        .replaceFirst("<showTitle>true</showTitle>","<showTitle>false</showTitle>");
+                var layout=PropertyTransfer.plan(actual,projected,actual,true);
+                check(layout.edits().size()==2);
+                check(MetadataReview.build(layout,actual,"").stream().anyMatch(row->row.name().contains("Подсказка")));
+                check(PropertyTransfer.apply(layout,actual).equals(projected));
+                System.out.println("Form.form tooltip and title OK");
+            }
             System.out.println("Form.form OK, chars: "+actual.length());
         }
         System.out.println("TransferTest OK");
