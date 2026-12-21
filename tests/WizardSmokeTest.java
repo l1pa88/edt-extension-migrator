@@ -63,6 +63,7 @@ public class WizardSmokeTest {
             check(tree.getSelection()[0]==group.getItem(1) && group.getItem(0).getChecked());
             find.setText("");
             var first=group.getItem(0);
+            check(first.getText(2).equals("Готово"));
             first.setChecked(false);
             Event e=new Event();e.item=first;e.detail=org.eclipse.swt.SWT.CHECK;
             tree.notifyListeners(org.eclipse.swt.SWT.Selection,e);
@@ -109,6 +110,23 @@ public class WizardSmokeTest {
             check(blocked.get(0).conflict());
             var kept=readChanges(root,base,tip,release,"project",m,Map.of(c.path(),Files.readString(file)));
             check(kept.get(0).declined() && !kept.get(0).included());
+            String initial="&НаСервере\nПроцедура Сверить(Отказ)\n А = 1;\n Б = 2;\nКонецПроцедуры";
+            var edits=BslMethodAnalyzer.compareLexically(initial,initial.replace("А = 1","А = 5"));
+            var partial=new Change("M",c.path(),"Модуль",c.modelState(),"",c.modelUuid(),new Object(),"",
+                    edits,Map.of(edits.get(0).newLine(),List.of()),null,"",false,true);
+            var review=new TransferSession(input,tip,tip,"project","dev",List.of(partial));
+            field(wizard,"session",review);invoke(wizard,"show",0);invoke(wizard,"buildTree");invoke(wizard,"show",1);
+            check(tree.getSelection()[0].getText(2).equals("Требуется проверка") && tree.getSelection()[0].getChecked());
+            var selected=review.plan.selected(c.path());
+            check(selected.size()==1 && new TransferSession.Draft(partial,selected).warnings().size()==1);
+            var denied=new Change("M",c.path(),"Модуль",c.modelState()+"; недоступен для расширения","",c.modelUuid(),
+                    new Object(),"",edits,partial.guards(),null,"",false,true);
+            var stop=new TransferSession(input,tip,tip,"project","dev",List.of(denied));
+            field(wizard,"session",stop);invoke(wizard,"buildTree");invoke(wizard,"show",1);
+            check(tree.getSelection()[0].getText(2).equals("Перенос невозможен") && !tree.getSelection()[0].getChecked());
+            var conflict=new TransferSession(input,tip,tip,"project","dev",blocked);
+            field(wizard,"session",conflict);invoke(wizard,"buildTree");invoke(wizard,"show",1);
+            check(tree.getSelection()[0].getText(2).equals("Конфликт") && ((Button)field(wizard,"resolve")).isEnabled());
             var done=new TransferSession(input,tip,tip,"project","dev",included);
             check(done.plan.complete() && done.plan.included.size()==1);
             field(wizard,"session",done);

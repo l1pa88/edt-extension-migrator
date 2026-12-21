@@ -28,6 +28,7 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         List<String> answers=List.of();
         boolean resolved,partial,shared;
         boolean reviewed;
+        List<Item> warnings() {return selection.stream().filter(i->i.status==TransferPlan.Status.REVIEW).toList();}
         Draft(Change change,List<Item> items) {
             this.change=change; selection=List.copyOf(items);key=TransferPlan.signature(items);
         }
@@ -92,7 +93,9 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
             for(var old:plan.items) if(item.key().equals(old.key()) && item.options.contains(old.choice)) {
                 item.checked=old.checked;item.choice=old.choice;break;
             }
-        cache.forEach((key,draft)->{if(!draft.change.path().equals(path))next.cache.put(key,draft);});
+        cache.forEach((key,draft)->{if(!draft.change.path().equals(path) && draft.selection.stream().allMatch(old->
+                next.plan.items.stream().anyMatch(i->i.key().equals(old.key()) && i.status==old.status && i.reason.equals(old.reason))))
+                next.cache.put(key,draft);});
         return next;
     }
 
@@ -339,10 +342,9 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
         for(var c:plan.declined) events.add(new Event("Пропущено",c.path(),c.methodAnalysis(),null));
         for(var c:plan.included) events.add(new Event("Уже в релизе",c.path(),c.methodAnalysis(),null));
         for(var item:plan.items) if(!item.checked||!finished.contains(item.file.path())) {
-            boolean conflict=item.options.isEmpty() && item.file.methodAnalysis()!=null
-                    && item.file.methodAnalysis().contains("Трёхстороннее слияние конфликтует");
-            events.add(new Event(conflict?"Конфликт":"Пропущено",item.name(),item.checked?"Операция остановлена":
-                    item.options.isEmpty()?"Требуется ручная проверка. "+item.note:"Не выбрано",null));
+            boolean conflict=item.status==TransferPlan.Status.CONFLICT;
+            events.add(new Event(conflict?"Конфликт":item.status==TransferPlan.Status.BLOCKED?"Перенос невозможен":"Пропущено",item.name(),item.checked?"Операция остановлена":
+                    item.options.isEmpty()?TransferPlan.guidance(item):"Не выбрано",null));
         }
         try {
             String report=checkBuild(Set.of(),monitor);
@@ -386,8 +388,11 @@ final class TransferSession extends AnalyzeBranchChangesHandler.MigrationEngine 
             linked.verify();
         } else {
             if(!old.equals(draft.original)) throw new IOException("Содержимое модуля изменилось.");
-            var allowed=replacementDrafts(c);
-            for(var item:draft.selection) if(!allowed.contains(item.method)) throw new IOException("EDT не подтвердила метод "+item.label());
+            for(var item:draft.selection) {
+                var check=assess(c,item.method);
+                if(check.verdict()==Verdict.BLOCKED || check.verdict()==Verdict.REVIEW && item.status!=TransferPlan.Status.REVIEW)
+                    throw new IOException(item.label()+" — "+check.reason()+" Повторите анализ.");
+            }
             validate(draft);
             updated=draft.result.replace("\r\n","\n").replace('\r','\n').replace("\n",old.contains("\r\n")?"\r\n":"\n");
         }

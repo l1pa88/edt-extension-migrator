@@ -108,7 +108,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 List<Change> unresolved = new ArrayList<>();
                 for (Change change : changes) unresolved.add(new Change(change.status, change.path, change.kind,
                         "Не удалось определить UUID объекта по изменённому файлу; требуется ручная проверка",
-                        change.diff, null, null, change.methodAnalysis, change.changedMethods, change.guards, change.properties, change.dependencies, change.included));
+                        change.diff, null, null, change.methodAnalysis, change.changedMethods, change.guards, change.properties, change.dependencies, change.included, change.partialAst));
                 monitor.worked(750);
                 return unresolved;
             }
@@ -193,7 +193,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                     if (!interceptionStatus.isBlank()) methodAnalysis += "\n" + interceptionStatus;
                 }
                 result.add(new Change(change.status, change.path, change.kind, modelState, change.diff,
-                        modelUuid, baseObject, methodAnalysis, change.changedMethods, change.guards, change.properties, change.dependencies, change.included));
+                        modelUuid, baseObject, methodAnalysis, change.changedMethods, change.guards, change.properties, change.dependencies, change.included, change.partialAst));
             }
             monitor.worked(250);
             return result;
@@ -1092,7 +1092,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             String kind = classify(path);
             String diff = file.diff();
             Map<Integer, List<String>> guards = new LinkedHashMap<>();
-            boolean included=false;
+            boolean included=false,partialAst=false;
             String methodAnalysis = "";
             List<BslMethodAnalyzer.MethodChange> changedMethods = List.of();
             if (path.endsWith(".bsl")) {
@@ -1121,6 +1121,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                                 BslMethodAnalyzer.Result transferAnalysis = BslMethodAnalyzer.compare(targetText, merged.text());
                                 changedMethods = BslMethodAnalyzer.restoreSourceFormatting(merged.text(), transferAnalysis.methods());
                                 BslMethodAnalyzer.verifyChanges(targetText,merged.text(),changedMethods);
+                                partialAst=transferAnalysis.baseHasSyntaxErrors() || transferAnalysis.sourceHasSyntaxErrors();
                                 for (var method : changedMethods) {
                                     if (method.newLine() < 1) continue;
                                     List<String> context = compilationContext(merged.text(), method.newLine());
@@ -1177,7 +1178,7 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                 kind="Изменения прав роли — сверить вручную";
             }
             changes.add(new Change(status, path, kind, "Модель EDT не проверена", diff, null, null,
-                    methodAnalysis, changedMethods, guards, properties, review, included));
+                    methodAnalysis, changedMethods, guards, properties, review, included, partialAst));
         }
         for (Change c:changes) requiredObjects.remove(c.path);
         requiredObjects.forEach((path,ref)->changes.add(new Change("Связь",path,
@@ -1788,26 +1789,34 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
             }
         }
 
-        static List<BslMethodAnalyzer.MethodChange> replacementDrafts(Change change) {
-            if (!change.path.endsWith(".bsl") || change.modelUuid == null
-                    || !change.modelState.contains("аннотации перехвата разрешены")
-                    || change.modelState.contains("недоступен для расширения")
-                    || !(change.modelState.contains("найден в расширении:") || isAdoptableMissing(change))
-                    || change.modelState.contains("не сопоставлен")) return List.of();
-            return change.changedMethods.stream()
-                    .filter(method -> LocalMethods.eligible(method) || method.hasBaseMethod() && "Изменён".equals(method.change())
-                            && isDraftableRecommendation(method)
-                            && method.sourceDeclarationCount() == 1 && !method.sourceAsync()
-                            && !method.sourceText().isBlank()
-                            // A complete &Вместо method keeps its own preprocessor
-                            // structure intact. Only the local &ИзменениеИКонтроль
-                            // patch renderer must reject edits across preprocessor blocks.
+        enum Verdict { READY, REVIEW, BLOCKED }
+        record Assessment(Verdict verdict,String reason) {
+            static Assessment blocked(String reason){return new Assessment(Verdict.BLOCKED,reason);}
+            static Assessment ready(){return new Assessment(Verdict.READY,"");}
+            static Assessment review(String reason){return new Assessment(Verdict.REVIEW,reason);}
+        }
 
-                            && targetSignatureMatches(change, method) && sourceAndBaseSignaturesMatch(method))
-                    .filter(method -> change.changedMethods.stream()
-                            .filter(other -> other.name().equalsIgnoreCase(method.name()))
-                            .count() == 1)
-                    .toList();
+        static Assessment assess(Change c,BslMethodAnalyzer.MethodChange m) {
+            if(!c.path.endsWith(".bsl") || c.modelUuid==null || c.modelObject==null || c.modelState.contains("не сопоставлен"))
+                return Assessment.blocked("EDT не сопоставила объект с модулем.");
+            if(c.modelState.contains("недоступен для расширения") || !c.modelState.contains("аннотации перехвата разрешены"))
+                return Assessment.blocked("EDT не подтвердила доступность перехвата для объекта и режима совместимости.");
+            if(!(c.modelState.contains("найден в расширении:") || isAdoptableMissing(c)))
+                return Assessment.blocked("EDT не подтвердила возможность заимствования объекта.");
+            if(!c.guards.containsKey(m.newLine()))return Assessment.blocked("Не проверены условия компиляции метода.");
+            if(m.sourceDeclarationCount()!=1 || c.changedMethods.stream().filter(x->x.name().equalsIgnoreCase(m.name())).count()!=1)
+                return Assessment.blocked("Не удалось однозначно определить объявление метода.");
+            if(LocalMethods.eligible(m))return Assessment.ready();
+            if(!m.hasBaseMethod() || !"Изменён".equals(m.change()) || m.sourceAsync() || m.sourceText().isBlank())
+                return Assessment.blocked("Этот вид изменения нельзя автоматически оформить как перехват.");
+            if(!sourceAndBaseSignaturesMatch(m))
+                return Assessment.blocked("Сигнатура или директивы задачи отличаются от релиза.");
+            if(!isDraftableRecommendation(m))return Assessment.blocked(m.recommendation());
+            var model=targetSignature(c,m);
+            if(model.verdict()==Verdict.BLOCKED)return model;
+            // readChanges verifies both isolated methods and their compilation context before setting guards.
+            if(c.partialAst) return Assessment.review("Разбор всего модуля неполный. Обе версии метода проверены отдельно. "+model.reason());
+            return model;
         }
 
         static boolean isDraftableRecommendation(BslMethodAnalyzer.MethodChange method) {
@@ -1872,50 +1881,53 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
                     .matcher(methodText).find();
         }
 
-        static boolean targetSignatureMatches(Change change, BslMethodAnalyzer.MethodChange sourceMethod) {
-            if (change.modelObject == null || !change.modelState.contains("аннотации перехвата разрешены")
-                    || change.modelState.contains("недоступен для расширения")
-                    || !(change.modelState.contains("найден в расширении:") || isAdoptableMissing(change))) return false;
+        static Assessment incomplete(Change change,BslMethodAnalyzer.MethodChange m,String reason) {
+            boolean conditional=change.guards.getOrDefault(m.newLine(),List.of()).stream().anyMatch(g->!g.startsWith("#Область "));
+            if(change.partialAst || conditional)return Assessment.review(reason);
+            return Assessment.blocked(reason+" Обновите модель EDT и повторите анализ.");
+        }
+
+        static Assessment targetSignature(Change change, BslMethodAnalyzer.MethodChange sourceMethod) {
             try {
                 Object module = moduleFromObject(change.modelObject, change.path);
-                if (module == null) return false;
+                if (module == null) return incomplete(change,sourceMethod,"EDT не вернула модель модуля.");
                 var bslBundle = Platform.getBundle("com._1c.g5.v8.dt.bsl.model");
-                if (bslBundle == null) return false;
+                if (bslBundle == null) return Assessment.blocked("Не загружена библиотека модели BSL.");
                 Class<?> moduleType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Module");
                 Class<?> methodType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Method");
                 Class<?> functionType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Function");
                 Class<?> formalParamType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.FormalParam");
                 Class<?> pragmaType = bslBundle.loadClass("com._1c.g5.v8.dt.bsl.model.Pragma");
-                if (!moduleType.isInstance(module)) return false;
+                if (!moduleType.isInstance(module)) return Assessment.blocked("EDT вернула объект другого типа вместо модуля.");
                 @SuppressWarnings("unchecked")
                 List<Object> methods = (List<Object>) moduleType.getMethod("getMethods").invoke(module);
                 Object targetMethod = null;
                 for (Object method : methods) {
                     String name = (String) methodType.getMethod("getName").invoke(method);
                     if (!name.equalsIgnoreCase(sourceMethod.name())) continue;
-                    if (targetMethod != null) return false;
+                    if (targetMethod != null) return Assessment.blocked("В модели EDT найдено несколько одноимённых методов.");
                     targetMethod = method;
                 }
-                // EDT omits declarations in inactive compilation branches. Both raw methods
-                // have already passed isolated AST checks. An actual model mismatch still fails.
-                if (targetMethod == null && change.guards.getOrDefault(sourceMethod.newLine(),List.of()).stream().anyMatch(g->!g.startsWith("#Область ")))
-                    return sourceAndBaseSignaturesMatch(sourceMethod);
-                if (targetMethod == null || functionType.isInstance(targetMethod) != sourceMethod.sourceFunction())
-                    return false;
+                if(targetMethod==null)return incomplete(change,sourceMethod,"Метод отсутствует в списке методов модели EDT.");
+                if(functionType.isInstance(targetMethod)!=sourceMethod.sourceFunction())
+                    return Assessment.blocked("Тип метода в EDT отличается от релиза (функция или процедура).");
                 if ((boolean) methodType.getMethod("isExport").invoke(targetMethod) != sourceMethod.sourceExported()
                         || (boolean) methodType.getMethod("isAsync").invoke(targetMethod) != sourceMethod.sourceAsync())
-                    return false;
+                    return Assessment.blocked("В EDT отличаются признаки Экспорт или Асинх.");
                 @SuppressWarnings("unchecked")
                 List<Object> parameters = (List<Object>) methodType.getMethod("getFormalParams").invoke(targetMethod);
                 List<String> parameterModes = new ArrayList<>();
                 for (Object parameter : parameters) parameterModes.add(parameterDescriptor(formalParamType, parameter));
-                if (!parameterModes.equals(sourceMethod.sourceParameterModes())) return false;
+                if (!parameterModes.equals(sourceMethod.sourceParameterModes()))
+                    return Assessment.blocked("Параметры метода в EDT отличаются от параметров исходного кода релиза.");
                 @SuppressWarnings("unchecked")
                 List<Object> pragmas = (List<Object>) methodType.getMethod("getPragmas").invoke(targetMethod);
-                return executionDirectiveNames(pragmas, pragmaType)
-                        .equals(sourceMethod.sourceExecutionDirectives());
+                var directives=executionDirectiveNames(pragmas,pragmaType);
+                if(!directives.equals(sourceMethod.sourceExecutionDirectives()))
+                    return Assessment.blocked("Директивы в EDT "+directives+" отличаются от директив релиза "+sourceMethod.sourceExecutionDirectives()+".");
+                return Assessment.ready();
             } catch (Exception ex) {
-                return false;
+                return incomplete(change,sourceMethod,"Не удалось прочитать сигнатуру EDT ("+ex.getClass().getSimpleName()+").");
             }
         }
 
@@ -1932,13 +1944,13 @@ public final class AnalyzeBranchChangesHandler extends AbstractHandler {
     record Change(String status, String path, String kind, String modelState, String diff,
             UUID modelUuid, Object modelObject, String methodAnalysis,
             List<BslMethodAnalyzer.MethodChange> changedMethods, Map<Integer, List<String>> guards,
-            PropertyTransfer.Plan properties, String dependencies, boolean included) {
+            PropertyTransfer.Plan properties, String dependencies, boolean included, boolean partialAst) {
         boolean conflict(){return methodAnalysis!=null && methodAnalysis.startsWith("Трёхстороннее слияние конфликтует");}
         boolean declined(){return methodAnalysis!=null && methodAnalysis.startsWith("Сохранён код релиза по решению");}
         Change(String status,String path,String kind,String modelState,String diff,UUID modelUuid,Object modelObject,
                 String methodAnalysis,List<BslMethodAnalyzer.MethodChange> changedMethods,Map<Integer,List<String>> guards,
                 PropertyTransfer.Plan properties,String dependencies) {
-            this(status,path,kind,modelState,diff,modelUuid,modelObject,methodAnalysis,changedMethods,guards,properties,dependencies,false);
+            this(status,path,kind,modelState,diff,modelUuid,modelObject,methodAnalysis,changedMethods,guards,properties,dependencies,false,false);
         }
     }
 

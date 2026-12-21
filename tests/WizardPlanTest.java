@@ -7,6 +7,23 @@ import static ru.cicd.edt.extensionmigrator.AnalyzeBranchChangesHandler.*;
 
 public class WizardPlanTest {
     public static void main(String[] args) throws Exception {
+        String old="&НаСервере\nПроцедура Проверить(Отказ)\n А = 1;\n Б = 2;\nКонецПроцедуры";
+        var changed=BslMethodAnalyzer.compareLexically(old,old.replace("А = 1","А = 5"));
+        var m=changed.get(0);
+        var guard=Map.of(m.newLine(),List.<String>of());
+        var state="найден в расширении: Форма; аннотации перехвата разрешены";
+        var verified=new Change("M","src/Forms/Тест/Module.bsl","Модуль",state,"",UUID.randomUUID(),new Object(),"",changed,guard,null,"",false,true);
+        var assessment=MigrationEngine.assess(verified,m);
+        check(assessment.verdict()==MigrationEngine.Verdict.REVIEW && !assessment.reason().isBlank());
+        var warning=new TransferPlan.Item(verified,m,TransferPlan.options(m,"AFLT-1"),"",assessment);
+        check(warning.checked && warning.status==TransferPlan.Status.REVIEW);
+        for(var blocked:List.of(
+                new Change("M",verified.path(),"Модуль",state,"",UUID.randomUUID(),new Object(),"",changed,Map.of(),null,"",false,true),
+                new Change("M",verified.path(),"Модуль",state+"; недоступен для расширения","",UUID.randomUUID(),new Object(),"",changed,guard,null,"",false,true),
+                new Change("M",verified.path(),"Модуль",state,"",UUID.randomUUID(),new Object(),"",changed,guard,null,"",false,false)))
+            check(MigrationEngine.assess(blocked,m).verdict()==MigrationEngine.Verdict.BLOCKED);
+        var different=BslMethodAnalyzer.compareLexically(old,old.replace("Отказ","ДругойПараметр").replace("1;","4;")).get(0);
+        check(MigrationEngine.assess(verified,different).verdict()==MigrationEngine.Verdict.BLOCKED);
         String path="src/project/src/Documents/Заявка/Forms/Форма/Module.bsl";
         check(TransferPlan.parents(path).equals(List.of("Документы","Заявка","Форма")));
         check(TransferPlan.parents("src/CommonModules/Расчеты/Module.bsl").equals(List.of("Общие модули","Расчеты")));

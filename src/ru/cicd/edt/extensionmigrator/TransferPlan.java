@@ -9,7 +9,14 @@ import ru.cicd.edt.extensionmigrator.BslMethodAnalyzer.MethodChange;
 
 /** Session choices are independent of SWT rows. Only selected methods enter draft generation. */
 final class TransferPlan {
+    enum Status {
+        READY("Готово"), REVIEW("Требуется проверка"), CONFLICT("Конфликт"), BLOCKED("Перенос невозможен");
+        final String label;
+        Status(String label){this.label=label;}
+    }
     static final class Item {
+        final Status status;
+        final String reason;
         final Change file;
         final MethodChange method;
         final List<String> options;
@@ -17,6 +24,12 @@ final class TransferPlan {
         boolean checked;
         String choice;
         Item(Change file,MethodChange method,List<String> options,String note) {
+            this(file,method,options,note,Assessment.ready());
+        }
+        Item(Change file,MethodChange method,List<String> options,String note,Assessment check) {
+            status=file.conflict()?Status.CONFLICT:options.isEmpty()?Status.BLOCKED:
+                    check.verdict()==Verdict.REVIEW?Status.REVIEW:Status.READY;
+            reason=check.reason().strip();
             this.file=file; this.method=method; this.options=List.copyOf(options); this.note=note;
             checked=!options.isEmpty();
             choice=checked?options.get(0):"Вручную";
@@ -88,12 +101,15 @@ final class TransferPlan {
                 String info=c.properties()!=null?c.properties().description(engine.handlerPrefix):c.methodAnalysis();
                 items.add(new Item(c,null,metadata?List.of("Перенос XML"):List.of(),info+"\n"+note));
             } else {
-                var ready=allowed && engine.taskMarker()!=null && !engine.handlerPrefix.isBlank()
-                        ?replacementDrafts(c):List.<MethodChange>of();
                 for(var m:c.changedMethods()) {
-                    var choices=ready.contains(m) && c.guards().containsKey(m.newLine())?options(m,engine.taskMarker()):List.<String>of();
-                    items.add(new Item(c,m,choices,m.recommendation()+"\n"+note
-                            +(choices.isEmpty()?"\n"+c.methodAnalysis():"")));
+                    var check=engine.taskMarker()==null?Assessment.blocked("Не определён номер задачи AFLT."):
+                            engine.handlerPrefix.isBlank()?Assessment.blocked("Не определён префикс расширения."):assess(c,m);
+                    var choices=check.verdict()==Verdict.BLOCKED?List.<String>of():options(m,engine.taskMarker());
+                    if(choices.isEmpty() && check.verdict()!=Verdict.BLOCKED)
+                        check=Assessment.blocked("Не удалось сформировать ни один вариант перехвата.");
+                    String recommendation=m.recommendation().replace(" Резервное сопоставление по границам BSL; проверьте метод вручную.","");
+                    items.add(new Item(c,m,choices,recommendation+"\n"+note
+                            +(choices.isEmpty() || check.verdict()==Verdict.REVIEW?"\n"+c.methodAnalysis():""),check));
                 }
             }
         }
@@ -101,6 +117,7 @@ final class TransferPlan {
 
     static String explain(Item i) {
         if(i.method==null || i.options.isEmpty())return "";
+        String warning=i.status==Status.REVIEW?i.reason+"\nНа шаге согласования сверьте сигнатуру, директивы и тело метода с релизом.\n\n":"";
         String reason=switch(i.choice) {
             case "Перед" -> "Добавленные операторы выполнятся до исходного метода.";
             case "После" -> "Добавленные операторы выполнятся после исходного метода.";
@@ -108,10 +125,11 @@ final class TransferPlan {
             case "Вместо" -> "Расширение заменит весь метод. При обновлении релиза проверьте, что новые правки основной конфигурации сохранены.";
             default -> "Метод добавлен в задаче. Проверьте вызовы и зависимости.";
         };
-        return (i.options.get(0).equals(i.choice)?"Рекомендовано":"Выбрано вручную")+" · "+i.choice+"\n"+reason+"\n\n";
+        return warning+(i.options.get(0).equals(i.choice)?"Рекомендовано":"Выбрано вручную")+" · "+i.choice+"\n"+reason+"\n\n";
     }
 
     static String guidance(Item i) {
+        if(!i.reason.isBlank())return i.reason+" Проверьте метод в EDT и обновите план.";
         var c=i.file;
         String analysis=Objects.toString(c.methodAnalysis(),"");
         if (analysis.startsWith("Трёхстороннее слияние конфликтует"))
